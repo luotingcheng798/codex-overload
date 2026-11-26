@@ -6,9 +6,10 @@ https://chatgpt.com/backend-api/codex, retrying when the upstream answers
 with a server-overload ("Selected model is at capacity") response instead of
 handing that failure straight to Codex.
 
-Everything is byte-transparent: request bodies (including zstd-compressed
-ones) and auth headers are forwarded untouched. Only the very start of the
-SSE stream is inspected to decide whether the attempt succeeded.
+Successful response bytes, request bodies and auth headers are forwarded
+unchanged. A bounded decoded copy of SSE is inspected before commit; only
+explicit refusals may be retried, never committed output. Diagnostic logs
+contain response metadata and event types, not response text or credentials.
 """
 
 import argparse
@@ -23,6 +24,7 @@ import json
 import math
 import os
 import random
+import re
 import select
 import socket
 import socketserver
@@ -61,7 +63,7 @@ def is_denied(err):
     if not isinstance(err, dict):
         return False
     text = " ".join(str(err.get(k) or "").lower() for k in ("code", "type", "message"))
-    return any(word in text for word in ("quota", "billing", "insufficient", "authentication", "unauthorized", "invalid_api_key"))
+    return any(word in text for word in ("quota", "billing", "insufficient", "authentication", "unauthorized", "invalid_api_key", "rate_limit", "rate limit", "usage_limit", "usage limit", "too_many_requests", "access_denied", "permission_denied", "forbidden"))
 
 
 def is_overload(err):
@@ -77,6 +79,7 @@ class SSEFrames:
         self.line = bytearray()
         self.data = []
         self.after_cr = False
+        self.first_line = True
 
     def feed(self, chunk):
         for char in chunk:
@@ -88,6 +91,10 @@ class SSEFrames:
                 line = bytes(self.line)
                 self.line.clear()
                 self.after_cr = char == 13
+                if self.first_line:
+                    self.first_line = False
+                    if line.startswith(b"\xef\xbb\xbf"):
+                        line = line[3:]
                 if not line:
                     if self.data:
                         payload = b"\n".join(self.data)
@@ -198,7 +205,7 @@ def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     with LOG_LOCK:
         print(line, flush=True)
-        if ARGS.log:
+        if ARGS is not None and ARGS.log:
             try:
                 if LOG_SIZE[0] > LOG_MAX:
                     os.replace(ARGS.log, ARGS.log + ".1")
@@ -256,6 +263,57 @@ def forward_headers(handler):
     return out
 
 
+# Codex 0.171.0 has separate sideband metadata event names. Do not
+# generalize this allowlist to arbitrary codex.* events, tool items, or errors.
+PASSIVE_HEADER_NAMES = {
+    "openai-model", "x-openai-model", "x-models-etag", "x-request-id",
+    "x-reasoning-included",
+}
+
+
+def passive_codex_metadata(evt):
+    kind = evt.get("type")
+    if kind == "codex.response.metadata":
+        if not set(evt) <= {"type", "sequence_number", "response_id", "headers"}:
+            return False
+        headers = evt.get("headers")
+        if not isinstance(headers, dict):
+            return False
+        # Only informational headers, not state, policy, or quota decisions.
+        return all(k.lower() in PASSIVE_HEADER_NAMES and
+                   (isinstance(v, str) or (isinstance(v, list) and
+                    all(isinstance(x, str) for x in v)))
+                   for k, v in headers.items())
+    if kind == "codex.rate_limits":
+        if not set(evt) <= {"type", "sequence_number", "plan_type", "rate_limits",
+                            "credits", "metered_limit_name", "limit_name"}:
+            return False
+        # A rate snapshot is not an overload error. Buffer only clearly
+        # non-exhausted informational snapshots; ambiguous/exhausted ones
+        # must be sent to the client without relay replay.
+        windows = evt.get("rate_limits")
+        if not isinstance(windows, dict) or not set(windows) <= {"primary", "secondary"}:
+            return False
+        seen = False
+        for window in windows.values():
+            if window is None:
+                continue
+            if not isinstance(window, dict) or not set(window) <= {"used_percent", "window_minutes", "reset_at"}:
+                return False
+            used = window.get("used_percent")
+            if type(used) not in (int, float) or not 0 <= used < 100:
+                return False
+            seen = True
+        credits = evt.get("credits")
+        if credits is not None:
+            if (not isinstance(credits, dict) or
+                    not set(credits) <= {"has_credits", "unlimited", "balance"} or
+                    not (credits.get("has_credits") is True or credits.get("unlimited") is True)):
+                return False
+        return seen
+    return False
+
+
 def classify_event(payload):
     """Only known empty setup events may be buffered; unknown output commits."""
     try:
@@ -271,6 +329,8 @@ def classify_event(payload):
     if kind in ("error", "response.error", "response.failed"):
         err = err if isinstance(err, dict) else evt
         return ("retry", "overload") if is_overload(err) else ("commit", "error event")
+    if passive_codex_metadata(evt):
+        return None, "passive codex metadata"
     if kind in ("response.created", "response.in_progress", "response.queued", "response.metadata", "ping"):
         return ("commit", "lifecycle output") if response.get("output") else (None, None)
     item = evt.get("item")
@@ -282,7 +342,155 @@ def classify_event(payload):
     return "commit", "output event"
 
 
-def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
+def event_label(payload):
+    """Log only short protocol type identifiers, never event bodies or values."""
+    try:
+        obj = json.loads(payload)
+    except (ValueError, TypeError):
+        return "invalid-json"
+    if not isinstance(obj, dict):
+        return "non-object"
+    kind = obj.get("type")
+    if kind is None:
+        return "missing-type"
+    if (isinstance(kind, str) and len(kind) <= 96 and
+            re.fullmatch(r"(?:(?:response|codex|responsesapi)\.[a-z_][a-z0-9_-]*(?:\.[a-z_][a-z0-9_-]*)*|error|ping)", kind)):
+        return kind
+    return "unrecognized-type"
+
+
+# Inspect a separate, bounded decoded copy; never modify successful wire bytes.
+INSPECT_LIMIT = 262144
+
+
+class InspectionLimit(Exception):
+    pass
+
+
+class _BoundedSink:
+    def __init__(self):
+        self.data = bytearray()
+        self.limit = 0
+
+    def reset(self, limit):
+        self.data.clear()
+        self.limit = limit
+
+    def write(self, data):
+        if len(self.data) + len(data) > self.limit:
+            raise InspectionLimit("decoded inspection limit")
+        self.data.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+class InspectionDecoder:
+    def __init__(self, encoding):
+        self.encoding = encoding
+        if encoding == "gzip":
+            self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            self.decoder = zlib.decompressobj()
+        elif encoding == "zstd":
+            import zstandard
+            self.sink = _BoundedSink()
+            self.decoder = zstandard.ZstdDecompressor(max_window_size=65536).stream_writer(
+                self.sink, write_size=16384, closefd=False)
+        elif encoding not in ("", "identity"):
+            raise ValueError("unsupported content encoding")
+
+    def feed(self, data, limit):
+        if limit <= 0:
+            raise InspectionLimit("decoded inspection limit")
+        if self.encoding in ("", "identity"):
+            if len(data) > limit:
+                raise InspectionLimit("decoded inspection limit")
+            return data
+        if self.encoding in ("gzip", "deflate"):
+            out = self.decoder.decompress(data, limit + 1)
+            if len(out) > limit or self.decoder.unconsumed_tail or self.decoder.unused_data:
+                raise InspectionLimit("decoded inspection limit or multiple compressed members")
+            return out
+        self.sink.reset(limit)
+        self.decoder.write(data)
+        return bytes(self.sink.data)
+
+
+def response_metadata(headers):
+    values = {k.lower(): v for k, v in headers.items()}
+    ctype = values.get("content-type", "").split(";", 1)[0].strip().lower()
+    encoding = values.get("content-encoding", "identity").strip().lower()
+    transfer = values.get("transfer-encoding", "").strip().lower()
+    def safe(v):
+        return (v or "absent") if re.fullmatch(r"[a-z0-9_./+, -]{0,100}", v) else "other"
+    return ctype, encoding, f"content-type={safe(ctype)} content-encoding={safe(encoding)} transfer-encoding={safe(transfer)}"
+
+
+# A missing Content-Type is not proof of SSE. Probe only a bounded prefix
+# for standard SSE field syntax; never infer overload from raw text or JSON.
+SNIFF_LIMIT = 8192
+SSE_PREFIXES = (b"data:", b"event:", b"id:", b"retry:", b":")
+
+
+def sniff_sse_prefix(data):
+    """Return sse, pending or other; no response contents are logged."""
+    head = bytes(data[:SNIFF_LIMIT])
+    bom = b"\xef\xbb\xbf"
+    if len(head) < len(bom) and bom.startswith(head):
+        return "pending"
+    if head.startswith(bom):
+        head = head[len(bom):]
+    head = head.lstrip(b"\r\n")
+    if any(head.startswith(prefix) for prefix in SSE_PREFIXES):
+        return "sse"
+    if len(data) < SNIFF_LIMIT and any(prefix.startswith(head) for prefix in SSE_PREFIXES):
+        return "pending"
+    return "other"
+
+
+def mark_sse(headers):
+    return dict({k: v for k, v in headers.items() if k.lower() != "content-type"},
+                **{"Content-Type": "text/event-stream"})
+
+
+def decoded_error_headers(headers):
+    # Only used for an explicit pre-commit error when retries are exhausted.
+    # A truncated compressed prefix would not be a valid compressed response.
+    removed = HOP_BY_HOP | {"content-encoding", "content-md5", "digest", "content-digest", "repr-digest", "etag", "content-range"}
+    return {k: v for k, v in headers.items() if k.lower() not in removed}
+
+
+class StreamDiagnostic:
+    def __init__(self, cport):
+        self.cport = cport
+        self.parser = SSEFrames()
+        self.completed = False
+        self.overload = False
+        self.disabled = False
+
+    def feed(self, chunk):
+        if self.disabled:
+            return
+        # Bound diagnostic memory even for malformed streams.
+        if len(self.parser.line) + sum(map(len, self.parser.data)) + len(chunk) > 1048576:
+            self.disabled = True
+            log(f"[{self.cport}] diagnostic: SSE inspection size limit")
+            return
+        for payload in self.parser.feed(chunk):
+            kind = event_label(payload)
+            verdict, _ = classify_event(payload)
+            if verdict == "retry":
+                self.overload = True
+                log(f"[{self.cport}] diagnostic: post-commit overload event={kind}; not replayed")
+            elif kind in ("error", "response.error", "response.failed", "response.incomplete"):
+                log(f"[{self.cport}] diagnostic: post-commit terminal/error event={kind}")
+            elif kind == "response.completed":
+                self.completed = True
+
+
+def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cport="?",
             stream_idle_timeout=None):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
     conn = upstream_connection(min(timeout, max(0.05, commit_by - time.monotonic())))
@@ -301,41 +509,96 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False,
         response_headers = dict(resp.getheaders())
         if resp.status != 200:
             data = resp.read()
+            _, encoding, _ = response_metadata(response_headers)
             try:
-                doc = json.loads(data)
+                raw_error = InspectionDecoder(encoding).feed(data, INSPECT_LIMIT) if data else b""
+            except Exception:
+                return "passthrough", resp.status, response_headers, data, None, "uninspected HTTP error"
+            try:
+                doc = json.loads(raw_error)
                 error = doc.get("error", doc) if isinstance(doc, dict) else {}
             except ValueError:
                 error = {}
-            mode = "retry" if resp.status in (429, 500, 502, 503, 504) and not is_denied(error) else "passthrough"
+                if resp.status == 429:
+                    return "passthrough", resp.status, response_headers, data, None, "unclassified HTTP 429"
+            mode = "retry" if ((resp.status == 429 and is_overload(error))
+                               or (resp.status in (500, 502, 503, 504) and not is_denied(error))) else "passthrough"
             return mode, resp.status, response_headers, data, None, "http " + str(resp.status)
-        ctype = resp.getheader("Content-Type", "").lower()
-        encoding = resp.getheader("Content-Encoding", "identity").lower()
-        if "text/event-stream" not in ctype or encoding not in ("", "identity"):
-            # No SSE inspection of JSON, binary, or compressed bodies.
+        watch.stream_idle_timeout = stream_idle_timeout
+        ctype, encoding, meta = response_metadata(response_headers)
+        log(f"[{cport}] diagnostic: response headers {meta}")
+        sniffing = not ctype
+        if ctype != "text/event-stream" and not sniffing:
+            log(f"[{cport}] diagnostic: commit without SSE inspection (non-SSE content type)")
             watch.commit()
             conn._relay_watch = watch
             retained = True
             return "stream", 200, response_headers, b"", conn, resp
-        watch.stream_idle_timeout = stream_idle_timeout
+        try:
+            decoder = InspectionDecoder(encoding)
+        except Exception as exc:
+            log(f"[{cport}] diagnostic: commit without SSE inspection (decoder unavailable: {type(exc).__name__})")
+            watch.commit()
+            conn._relay_watch = watch
+            retained = True
+            return "stream", 200, response_headers, b"", conn, resp
+        if sniffing:
+            log(f"[{cport}] diagnostic: missing content-type; probing bounded SSE prefix")
+        else:
+            log(f"[{cport}] diagnostic: SSE inspection active encoding={encoding or 'identity'}")
         prelude = bytearray()
+        decoded = bytearray()
         parser = SSEFrames()
         while True:
             chunk = resp.read1(65536)
             if not chunk:
-                # EOF is not evidence of overload. Surface it without replay.
+                # An undecided missing-type response is passed through unchanged.
+                if sniffing:
+                    log(f"[{cport}] diagnostic: missing content-type; EOF before SSE identification; not replayed")
+                    return "passthrough", 200, response_headers, bytes(prelude), None, "unidentified response"
+                # EOF alone does not prove rejection; never replay ambiguously.
                 return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: upstream ended before output\n", None, "early EOF"
             prelude.extend(chunk)
-            for payload in parser.feed(chunk):
-                if not payload:
+            verdict = None
+            try:
+                plain = decoder.feed(chunk, INSPECT_LIMIT - len(decoded))
+                decoded.extend(plain)
+            except Exception as exc:
+                log(f"[{cport}] diagnostic: commit inspection stopped ({type(exc).__name__}); original bytes preserved")
+                verdict = "commit"
+            if verdict != "commit" and sniffing:
+                detected = sniff_sse_prefix(decoded)
+                if detected == "sse":
+                    sniffing = False
+                    response_headers = mark_sse(response_headers)
+                    # Refeed all decoded bytes buffered during prefix detection.
+                    plain = bytes(decoded)
+                    log(f"[{cport}] diagnostic: missing content-type; SSE detected from body prefix")
+                    log(f"[{cport}] diagnostic: SSE inspection active encoding={encoding or 'identity'}")
+                elif detected == "pending" and len(prelude) < INSPECT_LIMIT and len(decoded) < INSPECT_LIMIT:
                     continue
-                verdict, info = classify_event(payload)
-                if verdict == "retry":
-                    return "retry", 200, response_headers, bytes(prelude), None, info
-                if verdict == "commit":
-                    break
-            else:
-                verdict = None
-            if verdict == "commit" or len(prelude) >= 262144:
+                else:
+                    verdict = "commit"
+                    log(f"[{cport}] diagnostic: missing content-type; SSE not established; forwarding without replay")
+            if verdict != "commit":
+                for payload in parser.feed(plain):
+                    if not payload:
+                        continue
+                    verdict, info = classify_event(payload)
+                    if verdict == "retry":
+                        if encoding not in ("", "identity"):
+                            return "retry", 200, decoded_error_headers(response_headers), bytes(decoded), None, info
+                        return "retry", 200, response_headers, bytes(prelude), None, info
+                    if verdict is None and info == "passive codex metadata":
+                        log(f"[{cport}] diagnostic: buffered event={event_label(payload)} reason={info}")
+                    if verdict == "commit":
+                        log(f"[{cport}] diagnostic: commit event={event_label(payload)} reason={info}")
+                        break
+                else:
+                    verdict = None
+            if verdict == "commit" or len(prelude) >= INSPECT_LIMIT or len(decoded) >= INSPECT_LIMIT:
+                if verdict != "commit":
+                    log(f"[{cport}] diagnostic: commit due to prelude size limit")
                 watch.commit()
                 conn._relay_watch = watch
                 retained = True
@@ -430,6 +693,7 @@ class Handler(BaseHTTPRequestHandler):
             # Built-in openai tries WebSocket first. Explicitly decline the
             # upgrade so Codex falls back to HTTP/SSE; never proxy credentials
             # or attempt to buffer a persistent WebSocket as an HTTP response.
+            log(f"[{self.client_address[1]}] diagnostic: WebSocket declined (426)")
             self._send_simple(426, {"Content-Type": "text/plain"},
                               b"relay: WebSocket unavailable; use HTTP/SSE\n")
             return
@@ -472,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             attempt_no += 1
             mode, status, resp_headers, prelude, conn, resp = attempt(
                 upstream_path, headers, body, ARGS.timeout,
-                min(deadline, time.monotonic() + ARGS.commit_deadline), self._client_gone,
+                min(deadline, time.monotonic() + ARGS.commit_deadline), self._client_gone, cport,
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
             )
             if mode == "stream":
@@ -532,35 +796,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream_back(self, resp_headers, prelude, conn, resp):
         # Once committed, preserve all bytes and close even if header delivery fails.
+        cport = getattr(self, "client_address", (None, "?"))[1]
+        ctype_diag, encoding_diag, _ = response_metadata(resp_headers)
+        diag = None
+        decoder_diag = None
         started = time.monotonic()
         forwarded = 0
         outcome = "eof"
-        terminal = "none"
-        parser = SSEFrames()
-        inspect_sse = (any(k.lower() == "content-type" and "text/event-stream" in v.lower()
-                           for k, v in resp_headers.items())
-                       and not any(k.lower() == "content-encoding" and v.lower() not in ("", "identity")
-                                   for k, v in resp_headers.items()))
+        if ctype_diag == "text/event-stream":
+            try:
+                decoder_diag = InspectionDecoder(encoding_diag)
+                diag = StreamDiagnostic(cport)
+            except Exception as exc:
+                log(f"[{cport}] diagnostic: post-commit inspection unavailable ({type(exc).__name__})")
 
-        def observe(chunk):
-            nonlocal terminal, parser
-            if inspect_sse and parser is not None:
-                for payload in parser.feed(chunk):
-                    try:
-                        evt = json.loads(payload)
-                    except (ValueError, TypeError, RecursionError):
-                        continue
-                    kind = evt.get("type") if isinstance(evt, dict) else None
-                    if kind in ("response.completed", "response.failed", "response.incomplete",
-                                "response.error", "error"):
-                        terminal = kind
-                # Diagnostics must not accumulate an unbounded partial event.
-                if len(parser.line) + sum(map(len, parser.data)) > 262144:
-                    parser = None
+        def inspect(chunk):
+            if not chunk or diag is None or diag.disabled:
+                return
+            try:
+                diag.feed(decoder_diag.feed(chunk, 1048576))
+            except Exception as exc:
+                diag.disabled = True
+                log(f"[{cport}] diagnostic: post-commit inspection stopped ({type(exc).__name__})")
+
         try:
             self.send_response(200)
-            ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "text/event-stream")
-            self.send_header("Content-Type", ctype)
+            ctype = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), None)
+            if ctype:
+                self.send_header("Content-Type", ctype)
             for key, value in resp_headers.items():
                 if key.lower() not in HOP_BY_HOP | {"content-type", "cache-control"}:
                     self.send_header(key, value)
@@ -568,25 +831,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            inspect(prelude)
+            forwarded += len(prelude)
             self.wfile.write(prelude)
             self.wfile.flush()
-            forwarded += len(prelude)
-            observe(prelude)
             while True:
                 chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
                 if not chunk:
                     break
+                inspect(chunk)
+                forwarded += len(chunk)
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                forwarded += len(chunk)
-                observe(chunk)
-        except (OSError, http.client.HTTPException) as exc:
+            if diag:
+                log(f"[{cport}] diagnostic: stream EOF completed={diag.completed} overload={diag.overload} inspection_limited={diag.disabled}")
+        except (BrokenPipeError, ConnectionResetError, OSError, http.client.HTTPException) as exc:
             outcome = "upstream idle timeout" if isinstance(exc, TimeoutError) else "transport interrupted"
+            watch = getattr(conn, "_relay_watch", None)
+            reason = (watch.reason if watch else None) or "transport or write error"
+            completed = diag.completed if diag and not diag.disabled else "unknown"
+            log(f"[{cport}] diagnostic: stream interrupted {type(exc).__name__} reason={reason} completed={completed}")
         finally:
             watch = getattr(conn, "_relay_watch", None)
             if watch and watch.reason:
                 outcome = watch.reason
-            cport = getattr(self, "client_address", (None, "?"))[1]
+            terminal = "response.completed" if diag and diag.completed else "none"
             log(f"[{cport}] stream ended: {outcome}; terminal={terminal}; "
                 f"forwarded={forwarded}B; elapsed={time.monotonic() - started:.1f}s; not replayed")
             if watch:
@@ -678,6 +947,7 @@ def main():
         ARGS.proxy = (host, int(port or 80))
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
+    log("diagnostic: response-compat v4 (bounded passive metadata handling)")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True
     try:
