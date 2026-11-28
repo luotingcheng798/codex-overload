@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ssl
 import json
 import math
 import os
@@ -63,7 +64,7 @@ def is_denied(err):
     if not isinstance(err, dict):
         return False
     text = " ".join(str(err.get(k) or "").lower() for k in ("code", "type", "message"))
-    return any(word in text for word in ("quota", "billing", "insufficient", "authentication", "unauthorized", "invalid_api_key", "rate_limit", "rate limit", "usage_limit", "usage limit", "too_many_requests", "access_denied", "permission_denied", "forbidden"))
+    return any(word in text for word in ("quota", "billing", "insufficient", "authentication", "unauthorized", "invalid_api_key", "rate_limit", "rate limit", "usage_limit", "usage limit", "too_many_requests", "access_denied", "permission_denied", "forbidden", "account_deactivated", "account_suspended", "limit_reached", "usage cap", "policy_violation", "safety_violation"))
 
 
 def is_overload(err):
@@ -343,7 +344,7 @@ def classify_event(payload):
 
 
 def event_label(payload):
-    """Log only short protocol type identifiers, never event bodies or values."""
+    """Diagnostic only: log short protocol identifiers, not arbitrary values."""
     try:
         obj = json.loads(payload)
     except (ValueError, TypeError):
@@ -353,10 +354,60 @@ def event_label(payload):
     kind = obj.get("type")
     if kind is None:
         return "missing-type"
-    if (isinstance(kind, str) and len(kind) <= 96 and
-            re.fullmatch(r"(?:(?:response|codex|responsesapi)\.[a-z_][a-z0-9_-]*(?:\.[a-z_][a-z0-9_-]*)*|error|ping)", kind)):
+    if isinstance(kind, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", kind):
         return kind
     return "unrecognized-type"
+
+
+def event_shape(payload):
+    """Bounded, content-free shape summary; never logs message bodies or credentials."""
+    try:
+        obj = json.loads(payload)
+    except (ValueError, TypeError):
+        return "shape=invalid-json"
+    if not isinstance(obj, dict):
+        return "shape=non-object"
+    fields = ("response", "item", "delta", "error", "headers", "metadata",
+              "rate_limits", "credits", "output", "usage", "status",
+              "sequence_number", "response_id", "data")
+    present = ",".join(key for key in fields if key in obj) or "none"
+    response = obj.get("response")
+    output = response.get("output") if isinstance(response, dict) else None
+    output_shape = ("empty" if output == [] else "nonempty" if isinstance(output, list)
+                    else "other" if output is not None else "absent")
+    item = obj.get("item")
+    item_type = item.get("type") if isinstance(item, dict) else None
+    known_item_types = ("message", "reasoning", "function_call", "custom_tool_call",
+                        "image_generation_call", "web_search_call", "computer_call")
+    item_label = item_type if item_type in known_item_types else ("other" if item is not None else "absent")
+    return (f"fields={present} response_output={output_shape} item_type={item_label}")
+
+
+def error_category(error):
+    """Classify without logging any error text or unrestricted upstream values."""
+    if not isinstance(error, dict):
+        return "unclassified"
+    text = " ".join(str(error.get(k) or "").lower() for k in ("code", "type", "message"))
+    if any(w in text for w in ("quota", "billing", "insufficient", "usage_limit",
+                                "usage limit", "usage cap")):
+        return "quota_or_usage"
+    if any(w in text for w in ("rate_limit", "rate limit", "too_many_requests",
+                                "limit_reached")):
+        return "rate_limit"
+    if is_denied(error):
+        return "authentication_or_access"
+    if is_overload(error):
+        return "explicit_overload"
+    return "unclassified"
+
+
+def apply_retry_guard(args):
+    """Reduce retry amplification even when an old launcher supplies larger values."""
+    args.max_attempts = min(5, max(1, args.max_attempts))
+    args.total_budget = min(120.0, max(1.0, args.total_budget))
+    args.backoff_base = max(5.0, args.backoff_base)
+    args.backoff_max = max(args.backoff_base, args.backoff_max, 30.0)
+    args.commit_deadline = min(args.total_budget, max(1.0, args.commit_deadline))
 
 
 # Inspect a separate, bounded decoded copy; never modify successful wire bytes.
@@ -500,6 +551,9 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
     try:
         try:
             conn.connect()
+        except ssl.SSLCertVerificationError:
+            log(f"[{cport}] diagnostic: TLS certificate verification failed; not retried")
+            return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: TLS certificate verification failed\n", None, "TLS certificate verification failed"
         except (OSError, http.client.HTTPException) as exc:
             return "retry", 0, {}, b"", None, "connect error: " + type(exc).__name__
         watch.sock = conn.sock
@@ -512,18 +566,18 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
             _, encoding, _ = response_metadata(response_headers)
             try:
                 raw_error = InspectionDecoder(encoding).feed(data, INSPECT_LIMIT) if data else b""
-            except Exception:
-                return "passthrough", resp.status, response_headers, data, None, "uninspected HTTP error"
-            try:
                 doc = json.loads(raw_error)
                 error = doc.get("error", doc) if isinstance(doc, dict) else {}
-            except ValueError:
-                error = {}
-                if resp.status == 429:
-                    return "passthrough", resp.status, response_headers, data, None, "unclassified HTTP 429"
-            mode = "retry" if ((resp.status == 429 and is_overload(error))
-                               or (resp.status in (500, 502, 503, 504) and not is_denied(error))) else "passthrough"
-            return mode, resp.status, response_headers, data, None, "http " + str(resp.status)
+                category = error_category(error)
+            except Exception:
+                category = "unclassified"
+            # Never replay quota, authentication, policy, generic rate-limit,
+            # or ambiguous HTTP errors. Only explicit transient overloads.
+            mode = ("retry" if resp.status in (429, 500, 502, 503, 504)
+                    and category == "explicit_overload" else "passthrough")
+            wait = retry_after(response_headers)
+            log(f"[{cport}] diagnostic: HTTP status={resp.status} category={category} retry_after_s={wait:.1f} action={mode}")
+            return mode, resp.status, response_headers, data, None, f"http {resp.status} ({category})"
         watch.stream_idle_timeout = stream_idle_timeout
         ctype, encoding, meta = response_metadata(response_headers)
         log(f"[{cport}] diagnostic: response headers {meta}")
@@ -592,7 +646,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                     if verdict is None and info == "passive codex metadata":
                         log(f"[{cport}] diagnostic: buffered event={event_label(payload)} reason={info}")
                     if verdict == "commit":
-                        log(f"[{cport}] diagnostic: commit event={event_label(payload)} reason={info}")
+                        log(f"[{cport}] diagnostic: commit event={event_label(payload)} reason={info} {event_shape(payload)}")
                         break
                 else:
                     verdict = None
@@ -727,7 +781,7 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"[{cport}] abandoning retries after {attempt_no} attempts (client gone)")
                 return
             if time.monotonic() >= deadline:
-                log(f"[{cport}] giving up after {attempt_no} attempts")
+                log(f"[{cport}] giving up after {attempt_no} attempts reason=total-budget")
                 if last:
                     self._retry_failure(*last)
                 else:
@@ -744,18 +798,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream_back(resp_headers, prelude, conn, resp)
                 return
             if mode == "passthrough":
-                log(f"[{cport}] attempt {attempt_no}: upstream {status}, passthrough ({resp})")
+                log(f"[{cport}] attempt {attempt_no}: upstream {status}, passthrough reason={resp}")
                 self._send_simple(status, resp_headers, prelude)
                 return
             last = (status, resp_headers, prelude)
             log(f"[{cport}] attempt {attempt_no}: retryable ({resp})")
             if attempt_no >= ARGS.max_attempts or time.monotonic() >= deadline:
-                log(f"[{cport}] giving up after {attempt_no} attempts")
+                reason = "attempt-limit" if attempt_no >= ARGS.max_attempts else "total-budget"
+                log(f"[{cport}] giving up after {attempt_no} attempts reason={reason}")
                 self._retry_failure(*last)
                 return
             delay = min(ARGS.backoff_max, ARGS.backoff_base * (1.6 ** (attempt_no - 1)))
-            delay = max(delay * random.uniform(0.7, 1.3), retry_after(resp_headers))
-            end = min(deadline, time.monotonic() + delay)
+            delay = max(delay * random.uniform(0.7, 1.3), ARGS.backoff_base, retry_after(resp_headers))
+            if time.monotonic() + delay >= deadline:
+                log(f"[{cport}] giving up after {attempt_no} attempts reason=insufficient-retry-budget")
+                self._retry_failure(*last)
+                return
+            log(f"[{cport}] diagnostic: retry delay_s={delay:.1f}")
+            end = time.monotonic() + delay
             while time.monotonic() < end:
                 if self._client_gone():
                     log(f"[{cport}] abandoning retries after {attempt_no} attempts (client gone)")
@@ -925,6 +985,10 @@ def main():
     p.add_argument("--log", default="")
     p.add_argument("--identity-file", default="", help="local key for installer readiness verification")
     ARGS = p.parse_args()
+    if not all(math.isfinite(v) for v in (ARGS.total_budget, ARGS.backoff_base,
+                                        ARGS.backoff_max, ARGS.commit_deadline, ARGS.timeout)):
+        p.error("timeout and retry parameters must be finite")
+    apply_retry_guard(ARGS)
     ARGS.identity_key = b""
     with open(__file__, "rb") as f:
         ARGS.relay_digest = hashlib.sha256(f.read()).hexdigest()
@@ -947,7 +1011,8 @@ def main():
         ARGS.proxy = (host, int(port or 80))
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log("diagnostic: response-compat v4 (bounded passive metadata handling)")
+    log("diagnostic: response-compat v5 (conservative diagnostics and retry guard)")
+    log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True
     try:
