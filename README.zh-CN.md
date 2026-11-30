@@ -69,6 +69,8 @@
 
 ### Windows
 
+**V6 自动代理模式：** 使用 `-Proxy auto`，自动检测本地 7890 / 7897、按 TLS 健康状况选择线路。详见 [V6 自动代理说明](docs/auto-proxy.md)。
+
 ```powershell
 git clone https://github.com/NewBeeM4n/codex-overload-fix.git
 cd codex-overload-fix

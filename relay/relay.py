@@ -16,6 +16,7 @@ import argparse
 import gzip
 import contextlib
 import email.utils
+import errno
 import hashlib
 import hmac
 import http.client
@@ -221,15 +222,150 @@ def log(msg):
 ARGS = None
 
 
-def upstream_connection(timeout):
+AUTO_PROXY_PORTS = (7890, 7897)
+AUTO_PROBE_TIMEOUT = 15.0
+
+
+class ProxyUnavailable(OSError):
+    pass
+
+
+def make_proxy_connection(host, port, route, timeout):
+    conn = http.client.HTTPSConnection(route[0], route[1], timeout=timeout)
+    conn.set_tunnel(host, port)
+    return conn
+
+
+def probe_proxy(host, port, route, timeout):
+    """Measure a verified TLS handshake, not an authenticated HTTP request."""
+    conn = make_proxy_connection(host, port, route, timeout)
+    started = time.monotonic()
+    try:
+        conn.connect()
+        return time.monotonic() - started
+    finally:
+        conn.close()
+
+
+def proxy_connect_failure(exc):
+    """Only transport failures before sending an upstream request permit failover."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return False
+    return (isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLEOFError,
+                             ssl.SSLZeroReturnError)) or
+            isinstance(exc, OSError) and getattr(exc, 'errno', None) in
+            (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN,
+             errno.ETIMEDOUT, errno.ECONNREFUSED, errno.ECONNRESET))
+
+
+class AutoProxyPool:
+    """Demand-driven, single-flight TLS probes with a short health cache.
+
+    No authorization, API requests, or upstream HTTP status influence route choice.
+    At most one probe thread per port may be outstanding.
+    """
+    def __init__(self, host, port, probe=probe_proxy, ttl=45.0):
+        self.host, self.port, self.probe = host, port, probe
+        self.routes = tuple(('127.0.0.1', p) for p in AUTO_PROXY_PORTS)
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.checked_at = None
+        self.samples = {}
+        self.failed_until = {}
+        self.pending = {}
+        self.selected = None
+
+    def _probe(self, route, timeout, result, done):
+        try:
+            latency = self.probe(self.host, self.port, route, timeout)
+            if math.isfinite(latency) and latency >= 0:
+                result[0] = latency
+        except (OSError, http.client.HTTPException, ValueError, TypeError):
+            pass
+        finally:
+            done.set()
+
+    def _refresh(self, deadline):
+        now = time.monotonic()
+        end = min(deadline, now + AUTO_PROBE_TIMEOUT)
+        jobs = {}
+        for route in self.routes:
+            if self.failed_until.get(route, 0) > now:
+                continue
+            job = self.pending.get(route)
+            if job is not None and job[0].is_set():
+                # A previously timed-out probe is stale; do not reuse its result.
+                self.pending.pop(route, None)
+                job = None
+            if job is None:
+                done, result = threading.Event(), [None]
+                job = (done, result)
+                self.pending[route] = job
+                threading.Thread(target=self._probe,
+                                 args=(route, max(0.05, end - now), result, done),
+                                 daemon=True).start()
+            jobs[route] = job
+        samples = {}
+        for route, (done, result) in jobs.items():
+            if done.wait(max(0.0, end - time.monotonic())):
+                self.pending.pop(route, None)
+                if result[0] is not None:
+                    samples[route] = result[0]
+        self.samples = samples
+        self.checked_at = time.monotonic()
+        summary = ' '.join(f'{r[1]}={samples[r]:.3f}s' if r in samples
+                           else f'{r[1]}=unavailable' for r in self.routes)
+        log(f'diagnostic: auto proxy health (verified TLS) {summary}')
+
+    def _usable(self, excluded):
+        now = time.monotonic()
+        return {r: t for r, t in self.samples.items()
+                if r not in excluded and self.failed_until.get(r, 0) <= now}
+
+    def choose(self, deadline, excluded=()):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.lock.acquire(timeout=remaining):
+            raise ProxyUnavailable('proxy selection deadline reached')
+        try:
+            now = time.monotonic()
+            if now >= deadline:
+                raise ProxyUnavailable('proxy selection deadline reached')
+            choices = self._usable(excluded)
+            age = float('inf') if self.checked_at is None else now - self.checked_at
+            if age >= self.ttl or (not choices and age >= 5.0) or (excluded and not choices):
+                self._refresh(deadline)
+                choices = self._usable(excluded)
+            if not choices or time.monotonic() >= deadline:
+                raise ProxyUnavailable('no healthy configured local proxy (7890, 7897)')
+            best = min(choices, key=choices.get)
+            # Avoid flapping on negligible differences; prefer a materially faster route.
+            if self.selected in choices and choices[self.selected] <= choices[best] + max(0.2, choices[best] * 0.2):
+                best = self.selected
+            if best != self.selected:
+                previous = self.selected[1] if self.selected else 'none'
+                self.selected = best
+                log(f'diagnostic: auto proxy selected port={best[1]} previous={previous}')
+            return best
+        finally:
+            self.lock.release()
+
+    def mark_failed(self, route):
+        with self.lock:
+            self.samples.pop(route, None)
+            self.failed_until[route] = time.monotonic() + 15.0
+            log(f'diagnostic: auto proxy network failure port={route[1]}; cooldown=15s')
+
+
+def upstream_connection(timeout, proxy_route=None):
     host = ARGS.upstream_host
     port = ARGS.upstream_port
+    if getattr(ARGS, 'proxy_pool', None) is not None or ARGS.proxy == 'auto':
+        if proxy_route is None:
+            raise ProxyUnavailable('auto proxy route was not selected')
+        return make_proxy_connection(host, port, proxy_route, timeout)
     if ARGS.proxy:
-        phost, pport = ARGS.proxy
-        conn = http.client.HTTPSConnection(phost, pport, timeout=timeout)
-        conn.set_tunnel(host, port)
-        return conn
-    if ARGS.upstream_scheme == "http":
+        return make_proxy_connection(host, port, ARGS.proxy, timeout)
+    if ARGS.upstream_scheme == 'http':
         return http.client.HTTPConnection(host, port, timeout=timeout)
     return http.client.HTTPSConnection(host, port, timeout=timeout)
 
@@ -542,9 +678,11 @@ class StreamDiagnostic:
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cport="?",
-            stream_idle_timeout=None):
+            stream_idle_timeout=None, proxy_route=None):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
-    conn = upstream_connection(min(timeout, max(0.05, commit_by - time.monotonic())))
+    connect_timeout = min(timeout, max(0.05, commit_by - time.monotonic()))
+    conn = (upstream_connection(min(connect_timeout, AUTO_PROBE_TIMEOUT), proxy_route)
+            if proxy_route is not None else upstream_connection(connect_timeout))
     watch = ConnectionWatch(conn, cancelled, commit_by)
     retained = False
     resp = None
@@ -555,8 +693,18 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
             log(f"[{cport}] diagnostic: TLS certificate verification failed; not retried")
             return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: TLS certificate verification failed\n", None, "TLS certificate verification failed"
         except (OSError, http.client.HTTPException) as exc:
+            if proxy_route is not None:
+                if watch.reason or cancelled() or time.monotonic() >= commit_by:
+                    return "passthrough", 504 if time.monotonic() >= commit_by else 502, {"Content-Type": "text/plain"}, b"relay: upstream connect cancelled or deadline reached\n", None, "connect cancelled or deadline"
+                if proxy_connect_failure(exc):
+                    return "proxy_retry", 0, {}, b"", None, "connect error: " + type(exc).__name__
+                return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: proxy tunnel setup failed; not retried\n", None, "proxy tunnel setup failed"
             return "retry", 0, {}, b"", None, "connect error: " + type(exc).__name__
         watch.sock = conn.sock
+        if proxy_route is not None:
+            if watch.reason or cancelled() or time.monotonic() >= commit_by:
+                raise OSError(watch.reason or "cancelled or deadline")
+            conn.sock.settimeout(min(timeout, max(0.05, commit_by - time.monotonic())))
         conn.request("POST", path, body=body, headers=headers)
         conn.sock = WatchedSocket(conn.sock, watch, timeout)
         resp = conn.getresponse()
@@ -775,6 +923,10 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + ARGS.total_budget
         attempt_no = 0
         last = None
+        pool = getattr(ARGS, 'proxy_pool', None)
+        proxy_route = None
+        excluded = set()
+        sent_upstream = False
         while True:
             if self._client_gone():
                 # Codex cancelled the turn or exited; stop burning upstream quota.
@@ -787,11 +939,22 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send_simple(504, {"Content-Type": "text/plain"}, b"relay: retry deadline reached\n")
                 return
+            if pool is not None and proxy_route is None:
+                try:
+                    proxy_route = pool.choose(deadline, excluded)
+                except ProxyUnavailable as exc:
+                    log(f"[{cport}] diagnostic: {exc}; no direct fallback")
+                    self._send_simple(503, {"Content-Type": "text/plain"}, b"relay: no healthy local proxy (7890, 7897)\n")
+                    return
+                if self._client_gone():
+                    return
+                log(f"[{cport}] diagnostic: request proxy_port={proxy_route[1]}")
             attempt_no += 1
             mode, status, resp_headers, prelude, conn, resp = attempt(
                 upstream_path, headers, body, ARGS.timeout,
                 min(deadline, time.monotonic() + ARGS.commit_deadline), self._client_gone, cport,
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
+                proxy_route=proxy_route,
             )
             if mode == "stream":
                 log(f"[{cport}] attempt {attempt_no}: ok, streaming")
@@ -803,6 +966,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             last = (status, resp_headers, prelude)
             log(f"[{cport}] attempt {attempt_no}: retryable ({resp})")
+            if status:
+                sent_upstream = True
+            if mode == "proxy_retry" and pool is not None:
+                pool.mark_failed(proxy_route)
+                if sent_upstream:
+                    # Pin all attempts after a POST has reached upstream. Never
+                    # rotate routes to change an overload or rate-limit outcome.
+                    log(f"[{cport}] diagnostic: pinned proxy failed; not replayed via another proxy")
+                    self._retry_failure(*last)
+                    return
+                excluded.add(proxy_route)
+                proxy_route = None
+                if len(excluded) >= len(pool.routes):
+                    self._retry_failure(*last)
+                    return
             if attempt_no >= ARGS.max_attempts or time.monotonic() >= deadline:
                 reason = "attempt-limit" if attempt_no >= ARGS.max_attempts else "total-budget"
                 log(f"[{cport}] giving up after {attempt_no} attempts reason={reason}")
@@ -840,19 +1018,54 @@ class Handler(BaseHTTPRequestHandler):
 
     def _passthrough(self, path, headers, body):
         started = time.time()
-        conn = upstream_connection(ARGS.timeout)
+        conn = None
         try:
+            pool = getattr(ARGS, 'proxy_pool', None)
+            if pool is None:
+                conn = upstream_connection(ARGS.timeout)
+            else:
+                deadline = time.monotonic() + min(ARGS.timeout, ARGS.total_budget)
+                excluded = set()
+                while True:
+                    route = pool.choose(deadline, excluded)
+                    if self._client_gone():
+                        return
+                    conn = upstream_connection(min(AUTO_PROBE_TIMEOUT, max(0.05, deadline - time.monotonic())), route)
+                    try:
+                        conn.connect()
+                    except (OSError, http.client.HTTPException) as exc:
+                        conn.close()
+                        conn = None
+                        if self._client_gone():
+                            return
+                        if not proxy_connect_failure(exc):
+                            raise
+                        pool.mark_failed(route)
+                        excluded.add(route)
+                        if len(excluded) >= len(pool.routes):
+                            raise ProxyUnavailable('no healthy configured local proxy (7890, 7897)') from exc
+                        continue
+                    if self._client_gone():
+                        return
+                    conn.sock.settimeout(ARGS.timeout)
+                    log(f"[{self.client_address[1]}] diagnostic: request proxy_port={route[1]}")
+                    break
+            # No failover after any request bytes have been sent.
             conn.request(self.command, path, body=body or None, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
             self._send_simple(resp.status, dict(resp.getheaders()), data)
             log(f"[{self.client_address[1]}] {self.command} {path} -> {resp.status} "
                 f"{len(data)}B in {time.time() - started:.1f}s")
+        except ProxyUnavailable as exc:
+            log(f"[{self.client_address[1]}] diagnostic: {exc}; no direct fallback")
+            self._send_simple(503, {"Content-Type": "text/plain"}, b"relay: no healthy local proxy (7890, 7897)\n")
         except Exception as exc:  # noqa: BLE001
             log(f"[{self.client_address[1]}] {self.command} {path} -> error {exc!r}")
             self._send_simple(502, {"Content-Type": "text/plain"}, f"relay: {exc}\n".encode())
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def _stream_back(self, resp_headers, prelude, conn, resp):
         # Once committed, preserve all bytes and close even if header delivery fails.
@@ -971,7 +1184,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--upstream", default="chatgpt.com/backend-api/codex")
-    p.add_argument("--proxy", default="", help="e.g. http://127.0.0.1:7897")
+    p.add_argument("--proxy", default="", help="auto (local 7890/7897), or e.g. http://127.0.0.1:7897")
     p.add_argument("--max-attempts", type=int, default=30)
     p.add_argument("--total-budget", type=float, default=300.0)
     p.add_argument("--backoff-base", type=float, default=1.0)
@@ -1006,12 +1219,18 @@ def main():
     ARGS.upstream_scheme, ARGS.upstream_host, ARGS.upstream_port, ARGS.upstream_prefix = (
         parse_upstream(ARGS.upstream)
     )
-    if ARGS.proxy:
+    ARGS.proxy_pool = None
+    if ARGS.proxy.lower() == 'auto':
+        if ARGS.upstream_scheme != 'https':
+            p.error('--proxy auto requires HTTPS upstream')
+        ARGS.proxy = 'auto'
+        ARGS.proxy_pool = AutoProxyPool(ARGS.upstream_host, ARGS.upstream_port)
+    elif ARGS.proxy:
         host, _, port = ARGS.proxy.replace("http://", "").partition(":")
         ARGS.proxy = (host, int(port or 80))
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log("diagnostic: response-compat v5 (conservative diagnostics and retry guard)")
+    log("diagnostic: response-compat v6 (auto proxy health and V5 retry guard)")
     log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True
