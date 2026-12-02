@@ -333,6 +333,30 @@ class WindowsInstallerTests(ConfigFixture):
         self.assertIn('Configuration failed', result.stdout)
         self.assertEqual(before, self.path.read_bytes())
 
+    def test_interactive_start_verifies_relay_and_watchdog(self):
+        # Uses a throwaway profile, without real autostart/config writes.
+        port = self.free_port()
+        self.addCleanup(self.kill_relays_under, str(Path(self.temp.name)))
+        result = self.run_ps('install.ps1', '-NoConfig', '-NoAutostart',
+                             '-LaunchMode', 'Interactive', '-Port', str(port),
+                             '-Proxy', 'http://127.0.0.1:7890')
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertIn('verified relay listening on 127.0.0.1:%d' % port, result.stdout)
+        self.assertIn('verified live watchdog PID(s):', result.stdout)
+        self.assertTrue(port_is_open(port))
+        state = Path(self.temp.name) / 'profile' / '.codex-overload-fix'
+        verified = subprocess.run(
+            [sys.executable, str(ROOT / 'relay' / 'identity.py'), 'check',
+             '--identity-file', str(state / 'identity.key'), '--port', str(port)],
+            capture_output=True, timeout=10)
+        self.assertEqual(0, verified.returncode, verified.stderr)
+        launcher = (state / 'start-relay.vbs').read_text(encoding='utf-16')
+        self.assertIn('--proxy http://127.0.0.1:7890', launcher)
+        watchdog = (state / 'watch-relay.vbs').read_text(encoding='utf-16')
+        self.assertIn('identity.py', watchdog)
+        self.assertIn(' occupied ', watchdog)
+        self.assertNotIn('netstat', watchdog)
+
     def test_the_relay_outlives_a_caller_that_closes_its_job(self):
         # A host that keeps a kill-on-close Job Object (a packaged app, some
         # editors) tears down every descendant of the shell it launched the

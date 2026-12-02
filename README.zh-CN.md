@@ -77,6 +77,12 @@
 
 ### Windows
 
+**Windows 安装器 v7.1：** 安装时会验证中继身份及看门狗进程是否存活，通过后才注册开机启动并修改 Codex 配置。普通独立 Windows 终端若反复卡在 Starting the relay...，且无安全软件拦截，可选择交互式启动模式：
+
+    powershell.exe -NoProfile -File scripts\install.ps1 -Proxy http://127.0.0.1:7890 -LaunchMode Interactive
+
+默认 Auto 保留 WMI 启动；WMI 返回成功却没有看门狗时，新安装器会明确报告失败。拒绝访问或安全软件明确拦截时，应检查日志，不要关闭防护。交互式模式不适用于带 kill-on-close Job Object 的宿主；此类场景应使用 WMI 或独立终端。此更新不改变中继源码和重试限制。
+
 **V7 自动代理模式：** 使用 `-Proxy auto`，自动检测本地 7890 / 7897、按 TLS 健康状况选择线路，断网时在预算内有限等待恢复。详见 [自动代理说明](docs/auto-proxy.md)。
 
 ```powershell
