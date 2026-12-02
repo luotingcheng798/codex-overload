@@ -1,4 +1,4 @@
-# V6.1: Local proxy recovery (7890 / 7897)
+# V7: Local proxy recovery (7890 / 7897)
 
 Use `-Proxy auto` with the Windows installer (or `--proxy auto` with the relay).
 Exit Codex before upgrading, uninstall the previous version using its original
@@ -21,8 +21,10 @@ available. Do not change account, model, or request contents.
   The existing 5-attempt/120-second guard and TLS validation remain unchanged.
 - Adopt the embedded retry hint and Retry-After-MS parsing from upstream commit
   1910d4e41651ee1599270f70b256ac0ec9eadd82 (MIT), keeping conservative
-  classification and the existing bounded SSE prelude. The upstream large
-  tool-echo buffering change is not included in this network-focused release.
+  classification. V7 also integrates the upstream large tool-echo handling,
+  bounded post-commit SSE diagnostics and dashboard changes. The default
+  prelude limit is 1 MiB for both raw and decoded bytes; see
+  [large tool echoes](large-tool-echoes.md).
 
 Offline regression tests:
 
@@ -33,7 +35,7 @@ Windows installation and real proxy behavior need separate verification.
 
 Typical logs:
 
-    diagnostic: response-compat v6.1 (bounded proxy recovery; conservative retry guard)
+    diagnostic: response-compat v7 (upstream large SSE handling; bounded proxy recovery; conservative retry guard)
     diagnostic: auto proxy health (verified TLS) 7890=unavailable(ConnectionRefusedError) 7897=unavailable(TimeoutError)
     [12345] diagnostic: waiting for local proxy recovery
     [12345] diagnostic: auto proxy recovered port=7897

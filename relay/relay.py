@@ -76,8 +76,13 @@ def is_overload(err):
 
 
 class SSEFrames:
-    """Frame multiline SSE data across chunks, including CR, LF and CRLF."""
-    def __init__(self):
+    """Frame SSE across chunks; skip oversized diagnostic events at real delimiters."""
+    def __init__(self, max_bytes=None):
+        self.max_bytes = max_bytes
+        self.event_bytes = 0
+        self.line_length = 0
+        self.skipping = False
+        self.skipped = 0
         self.line = bytearray()
         self.data = []
         self.after_cr = False
@@ -93,20 +98,34 @@ class SSEFrames:
                 line = bytes(self.line)
                 self.line.clear()
                 self.after_cr = char == 13
+                empty = self.line_length == 0
+                self.line_length = 0
                 if self.first_line:
                     self.first_line = False
                     if line.startswith(b"\xef\xbb\xbf"):
                         line = line[3:]
-                if not line:
+                        empty = not line and not self.skipping
+                if empty:
+                    self.event_bytes = 0
+                    self.skipping = False
                     if self.data:
                         payload = b"\n".join(self.data)
                         self.data.clear()
                         yield payload
-                elif line.startswith(b"data:"):
+                elif not self.skipping and line.startswith(b"data:"):
                     value = line[5:]
                     self.data.append(value[1:] if value.startswith(b" ") else value)
             else:
-                self.line.append(char)
+                self.line_length += 1
+                self.event_bytes += 1
+                if self.max_bytes is not None and self.event_bytes > self.max_bytes:
+                    if not self.skipping:
+                        self.skipped += 1
+                    self.skipping = True
+                    self.line.clear()
+                    self.data.clear()
+                if not self.skipping:
+                    self.line.append(char)
 
 
 class ResponseHeaders(dict):
@@ -132,19 +151,23 @@ def retry_after(headers):
     return max(delays)
 
 
-def event_retry_delay(payload):
+def event_details(payload):
     try:
         evt = json.loads(payload)
         if not isinstance(evt, dict):
-            return 0.0
+            return None, {}
         response = evt.get('response')
         response = response if isinstance(response, dict) else {}
         error = response.get('error') or evt.get('error')
-        error = error if isinstance(error, dict) else evt
-        headers = error.get('headers')
-        return retry_after(headers) if isinstance(headers, dict) else 0.0
+        return evt.get('type'), error if isinstance(error, dict) else evt
     except (ValueError, TypeError, RecursionError):
-        return 0.0
+        return None, {}
+
+
+def event_retry_delay(payload):
+    _, error = event_details(payload)
+    headers = error.get('headers')
+    return retry_after(headers) if isinstance(headers, dict) else 0.0
 
 
 class InterruptibleReader(io.RawIOBase):
@@ -612,6 +635,7 @@ def apply_retry_guard(args):
 
 # Inspect a separate, bounded decoded copy; never modify successful wire bytes.
 INSPECT_LIMIT = 262144
+DEFAULT_PRELUDE_LIMIT = 1048576
 
 
 class InspectionLimit(Exception):
@@ -720,29 +744,35 @@ def decoded_error_headers(headers):
 class StreamDiagnostic:
     def __init__(self, cport):
         self.cport = cport
-        self.parser = SSEFrames()
+        self.parser = SSEFrames(max_bytes=INSPECT_LIMIT)
         self.completed = False
         self.overload = False
         self.disabled = False
+        self.terminal = 'none'
+        self.error_code = 'none'
+        self.retry_delay = 0.0
 
     def feed(self, chunk):
         if self.disabled:
             return
-        # Bound diagnostic memory even for malformed streams.
-        if len(self.parser.line) + sum(map(len, self.parser.data)) + len(chunk) > 1048576:
-            self.disabled = True
-            log(f"[{self.cport}] diagnostic: SSE inspection size limit")
-            return
         for payload in self.parser.feed(chunk):
-            kind = event_label(payload)
-            verdict, _ = classify_event(payload)
-            if verdict == "retry":
-                self.overload = True
-                log(f"[{self.cport}] diagnostic: post-commit overload event={kind}; not replayed")
-            elif kind in ("error", "response.error", "response.failed", "response.incomplete"):
-                log(f"[{self.cport}] diagnostic: post-commit terminal/error event={kind}")
-            elif kind == "response.completed":
+            kind, error = event_details(payload)
+            if kind == 'response.completed':
                 self.completed = True
+                self.terminal = kind
+                self.error_code = 'none'
+                self.retry_delay = 0.0
+            elif kind in ('error', 'response.error', 'response.failed', 'response.incomplete'):
+                self.terminal = kind
+                code = error.get('code')
+                self.error_code = code if isinstance(code, str) and code in OVERLOAD_CODES else 'other'
+                headers = error.get('headers')
+                self.retry_delay = retry_after(headers) if isinstance(headers, dict) else 0.0
+                if kind != 'response.incomplete' and is_overload(error):
+                    self.overload = True
+                    log(f'[{self.cport}] diagnostic: post-commit overload event={kind}; not replayed')
+                else:
+                    log(f'[{self.cport}] diagnostic: post-commit terminal/error event={kind}')
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cport="?",
@@ -824,9 +854,10 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
             log(f"[{cport}] diagnostic: SSE inspection active encoding={encoding or 'identity'}")
         prelude = bytearray()
         decoded = bytearray()
+        prelude_limit = getattr(ARGS, "prelude_limit", DEFAULT_PRELUDE_LIMIT)
         parser = SSEFrames()
         while True:
-            chunk = resp.read1(65536)
+            chunk = resp.read1(min(65536, prelude_limit - len(prelude)))
             if not chunk:
                 # An undecided missing-type response is passed through unchanged.
                 if sniffing:
@@ -836,9 +867,13 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                 return "passthrough", 502, {"Content-Type": "text/plain"}, b"relay: upstream ended before output\n", None, "early EOF"
             prelude.extend(chunk)
             verdict = None
+            cap_hit = False
             try:
-                plain = decoder.feed(chunk, INSPECT_LIMIT - len(decoded))
+                plain = decoder.feed(chunk, prelude_limit - len(decoded))
                 decoded.extend(plain)
+            except InspectionLimit:
+                cap_hit = True
+                verdict = "commit"
             except Exception as exc:
                 log(f"[{cport}] diagnostic: commit inspection stopped ({type(exc).__name__}); original bytes preserved")
                 verdict = "commit"
@@ -851,10 +886,11 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                     plain = bytes(decoded)
                     log(f"[{cport}] diagnostic: missing content-type; SSE detected from body prefix")
                     log(f"[{cport}] diagnostic: SSE inspection active encoding={encoding or 'identity'}")
-                elif detected == "pending" and len(prelude) < INSPECT_LIMIT and len(decoded) < INSPECT_LIMIT:
+                elif detected == "pending" and len(prelude) < prelude_limit and len(decoded) < prelude_limit:
                     continue
                 else:
                     verdict = "commit"
+                    cap_hit = detected == "pending"
                     log(f"[{cport}] diagnostic: missing content-type; SSE not established; forwarding without replay")
             if verdict != "commit":
                 for payload in parser.feed(plain):
@@ -873,9 +909,9 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                         break
                 else:
                     verdict = None
-            if verdict == "commit" or len(prelude) >= INSPECT_LIMIT or len(decoded) >= INSPECT_LIMIT:
-                if verdict != "commit":
-                    log(f"[{cport}] diagnostic: commit due to prelude size limit")
+            if verdict == "commit" or len(prelude) >= prelude_limit or len(decoded) >= prelude_limit:
+                if cap_hit or verdict != "commit":
+                    log(f"[{cport}] prelude_cap_hit limit={prelude_limit}B; committing without replay")
                 watch.commit()
                 conn._relay_watch = watch
                 retained = True
@@ -1176,7 +1212,11 @@ class Handler(BaseHTTPRequestHandler):
             if not chunk or diag is None or diag.disabled:
                 return
             try:
-                diag.feed(decoder_diag.feed(chunk, 1048576))
+                if encoding_diag in ("", "identity"):
+                    diag.feed(chunk)
+                else:
+                    for pos in range(0, len(chunk), 65536):
+                        diag.feed(decoder_diag.feed(chunk[pos:pos+65536], DEFAULT_PRELUDE_LIMIT))
             except Exception as exc:
                 diag.disabled = True
                 log(f"[{cport}] diagnostic: post-commit inspection stopped ({type(exc).__name__})")
@@ -1217,9 +1257,13 @@ class Handler(BaseHTTPRequestHandler):
             watch = getattr(conn, "_relay_watch", None)
             if watch and watch.reason:
                 outcome = watch.reason
-            terminal = "response.completed" if diag and diag.completed else "none"
+            terminal = diag.terminal if diag else "none"
+            error_code = diag.error_code if diag else "none"
+            retry_delay = diag.retry_delay if diag else 0.0
+            skipped = diag.parser.skipped if diag else 0
             log(f"[{cport}] stream ended: {outcome}; terminal={terminal}; "
-                f"forwarded={forwarded}B; elapsed={time.monotonic() - started:.1f}s; not replayed")
+                f"forwarded={forwarded}B; elapsed={time.monotonic() - started:.1f}s; "
+                f"code={error_code}; retry_after={retry_delay:g}s; skipped_events={skipped}; not replayed")
             if watch:
                 watch.close()
             if hasattr(resp, 'close'):
@@ -1280,6 +1324,8 @@ def main():
     p.add_argument("--backoff-max", type=float, default=8.0)
     p.add_argument("--commit-deadline", type=float, default=120.0,
                    help="max seconds to hold the stream head while deciding to retry")
+    p.add_argument("--prelude-limit", type=int, default=DEFAULT_PRELUDE_LIMIT,
+                   help="maximum raw and decoded SSE prelude bytes (default: 1 MiB)")
     p.add_argument("--timeout", type=float, default=600.0)
     p.add_argument("--stream-idle-timeout", type=positive_seconds, default=None,
                    help="max seconds without upstream bytes in an SSE response (default: --timeout); "
@@ -1290,6 +1336,8 @@ def main():
     if not all(math.isfinite(v) for v in (ARGS.total_budget, ARGS.backoff_base,
                                         ARGS.backoff_max, ARGS.commit_deadline, ARGS.timeout)):
         p.error("timeout and retry parameters must be finite")
+    if not 1 <= ARGS.prelude_limit <= 16 * 1024 * 1024:
+        p.error("--prelude-limit must be between 1 and 16777216 bytes")
     apply_retry_guard(ARGS)
     ARGS.identity_key = b""
     with open(__file__, "rb") as f:
@@ -1319,7 +1367,7 @@ def main():
         ARGS.proxy = (host, int(port or 80))
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log("diagnostic: response-compat v6.1 (bounded proxy recovery; conservative retry guard)")
+    log("diagnostic: response-compat v7 (upstream large SSE handling; bounded proxy recovery; conservative retry guard)")
     log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True

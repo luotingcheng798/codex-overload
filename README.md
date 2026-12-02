@@ -20,6 +20,14 @@
 
 <br>
 
+## V7 fork update · December 2, 2026
+
+This fork merges upstream `1910d4e` (large SSE echoes, retry hints, terminal diagnostics and dashboard), retaining the V6.1 local proxy recovery option. Windows: install with `-Proxy auto` for local ports 7890/7897, or keep an explicit proxy. See [automatic proxy recovery](docs/auto-proxy.md). Retry attempts remain capped at 5 and the total budget at 120 seconds. The relay does not bypass rate, quota or access restrictions and never replays an ambiguous or committed POST.
+
+## Update · November 30, 2026: large tool echoes
+
+[Issue #9](https://github.com/NewBeeM4n/codex-overload-fix/issues/9) identified large setup echoes forcing early forwarding and disabling later diagnostics. The relay now buffers up to 1 MiB before a conservative cap commit, resumes diagnostics after oversized events, and honors retry delays inside overload events. The dashboard shows request/tool size maxima and stream endings. A reported 194 KB pass / 271 KB refusal is not a universal threshold; reducing unused connectors may help, while a new conversation alone does not remove tool definitions. See [behavior, limits and evidence](docs/large-tool-echoes.md).
+
 ## Update · November 16, 2026: capacity errors may have been addressed
 
 [Tibo (@thsottiaux) posted on X](https://x.com/thsottiaux/status/2122206990101536852) that the Codex team **might have fixed the “model at capacity” errors**. The accompanying chart reports the share of daily active Codex users with at least one turn ending in a capacity error, falling from a peak of **6.82%** to **0.085%** by November 12. This is a user-level metric, not the failure rate of all requests.
@@ -535,6 +543,7 @@ Shedding load is the right mechanism — a server-side queue at this scale turns
 | [@lighthouser-agent](https://github.com/lighthouser-agent) | The [fork's stream handling](https://github.com/lighthouser-agent/codex-overload-fix/blob/c0b0b9dd/relay/sse.py): conservative output boundaries, multiline SSE, cancellation/deadline handling and Retry-After informed the direct-endpoint reliability update. Third-party service adaptation was excluded. |
 | [@yyx0506](https://github.com/yyx0506) | The [fork](https://github.com/yyx0506/codex-overload-fix), starting at `6165ae54`: normal JSON response handling and image-output event coverage informed the direct-endpoint fixes. Account-pool and gateway features were excluded. |
 | [@ballardmandy69](https://github.com/ballardmandy69) | The [fork](https://github.com/ballardmandy69/codex-overload-fix), starting at `f3b374de`: incremental CR/LF/multiline SSE framing and conservative output classification. Alternative supervisors and Cloudflare 403 retries were excluded. |
+| [@CYZice](https://github.com/CYZice) | Provided request size comparisons and an SSE trace in [#9](https://github.com/NewBeeM4n/codex-overload-fix/issues/9), identifying how large tool echoes triggered early forwarding and prevented diagnostics from seeing subsequent overload errors. |
 
 </details>
 
