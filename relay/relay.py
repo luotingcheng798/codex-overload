@@ -109,16 +109,42 @@ class SSEFrames:
                 self.line.append(char)
 
 
+class ResponseHeaders(dict):
+    # Internal scheduling metadata, never emitted as an HTTP header.
+    event_retry_after = 0.0
+
+
 def retry_after(headers):
-    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), "")
-    try:
-        delay = float(value)
-    except (ValueError, TypeError):
+    normalized = {str(k).lower(): v for k, v in headers.items()}
+    delays = [getattr(headers, 'event_retry_after', 0.0)]
+    for key, divisor in (('retry-after', 1), ('retry-after-ms', 1000)):
+        value = normalized.get(key, '')
         try:
-            delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+            delay = float(value) / divisor
         except (ValueError, TypeError, OverflowError):
+            try:
+                delay = (email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+                         if divisor == 1 and isinstance(value, str) else 0.0)
+            except (ValueError, TypeError, OverflowError):
+                delay = 0.0
+        if math.isfinite(delay):
+            delays.append(max(0.0, min(delay, 86400.0)))
+    return max(delays)
+
+
+def event_retry_delay(payload):
+    try:
+        evt = json.loads(payload)
+        if not isinstance(evt, dict):
             return 0.0
-    return max(0.0, min(delay, 86400.0))
+        response = evt.get('response')
+        response = response if isinstance(response, dict) else {}
+        error = response.get('error') or evt.get('error')
+        error = error if isinstance(error, dict) else evt
+        headers = error.get('headers')
+        return retry_after(headers) if isinstance(headers, dict) else 0.0
+    except (ValueError, TypeError, RecursionError):
+        return 0.0
 
 
 class InterruptibleReader(io.RawIOBase):
@@ -224,9 +250,17 @@ ARGS = None
 
 AUTO_PROXY_PORTS = (7890, 7897)
 AUTO_PROBE_TIMEOUT = 15.0
+AUTO_RECOVERY_WAIT = 30.0
+AUTO_RECHECK = 3.0
+AUTO_FAST_ROUTE_GRACE = 2.0
+AUTO_LOCAL_RETRY_AFTER = '5'
 
 
 class ProxyUnavailable(OSError):
+    pass
+
+
+class ProxyCancelled(OSError):
     pass
 
 
@@ -259,101 +293,131 @@ def proxy_connect_failure(exc):
 
 
 class AutoProxyPool:
-    """Demand-driven, single-flight TLS probes with a short health cache.
-
-    No authorization, API requests, or upstream HTTP status influence route choice.
-    At most one probe thread per port may be outstanding.
-    """
+    """Single-flight TLS probes; no upstream API requests or credentials."""
     def __init__(self, host, port, probe=probe_proxy, ttl=45.0):
         self.host, self.port, self.probe = host, port, probe
         self.routes = tuple(('127.0.0.1', p) for p in AUTO_PROXY_PORTS)
         self.ttl = ttl
         self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
         self.checked_at = None
         self.samples = {}
         self.failed_until = {}
         self.pending = {}
         self.selected = None
+        self.failures = {}
+        self.probe_started = None
 
-    def _probe(self, route, timeout, result, done):
+    def _probe(self, route, timeout, token):
+        latency, failure = None, 'invalid_latency'
         try:
-            latency = self.probe(self.host, self.port, route, timeout)
-            if math.isfinite(latency) and latency >= 0:
-                result[0] = latency
-        except (OSError, http.client.HTTPException, ValueError, TypeError):
-            pass
+            value = self.probe(self.host, self.port, route, timeout)
+            if math.isfinite(value) and value >= 0:
+                latency, failure = value, None
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+            failure = type(exc).__name__
         finally:
-            done.set()
+            with self.changed:
+                current, valid = self.pending.get(route, (None, False))
+                if current is token:
+                    self.pending.pop(route, None)
+                    if valid:
+                        if latency is None:
+                            self.samples.pop(route, None)
+                            self.failures[route] = failure
+                        else:
+                            self.samples[route] = latency
+                            self.failures.pop(route, None)
+                if not self.pending:
+                    self.checked_at = time.monotonic()
+                    summary = ' '.join(f'{r[1]}={self.samples[r]:.3f}s' if r in self.samples
+                                       else f'{r[1]}=unavailable({self.failures.get(r, "cooldown")})'
+                                       for r in self.routes)
+                    log(f'diagnostic: auto proxy health (verified TLS) {summary}')
+                self.changed.notify_all()
 
-    def _refresh(self, deadline):
-        now = time.monotonic()
-        end = min(deadline, now + AUTO_PROBE_TIMEOUT)
-        jobs = {}
+    def _start_refresh(self, now):
+        if self.pending:
+            return
+        self.samples.clear()
+        self.probe_started = now
+        self.checked_at = now
         for route in self.routes:
             if self.failed_until.get(route, 0) > now:
                 continue
-            job = self.pending.get(route)
-            if job is not None and job[0].is_set():
-                # A previously timed-out probe is stale; do not reuse its result.
-                self.pending.pop(route, None)
-                job = None
-            if job is None:
-                done, result = threading.Event(), [None]
-                job = (done, result)
-                self.pending[route] = job
-                threading.Thread(target=self._probe,
-                                 args=(route, max(0.05, end - now), result, done),
-                                 daemon=True).start()
-            jobs[route] = job
-        samples = {}
-        for route, (done, result) in jobs.items():
-            if done.wait(max(0.0, end - time.monotonic())):
-                self.pending.pop(route, None)
-                if result[0] is not None:
-                    samples[route] = result[0]
-        self.samples = samples
-        self.checked_at = time.monotonic()
-        summary = ' '.join(f'{r[1]}={samples[r]:.3f}s' if r in samples
-                           else f'{r[1]}=unavailable' for r in self.routes)
-        log(f'diagnostic: auto proxy health (verified TLS) {summary}')
+            token = object()
+            self.pending[route] = (token, True)
+            threading.Thread(target=self._probe, args=(route, AUTO_PROBE_TIMEOUT, token), daemon=True).start()
 
     def _usable(self, excluded):
         now = time.monotonic()
         return {r: t for r, t in self.samples.items()
                 if r not in excluded and self.failed_until.get(r, 0) <= now}
 
-    def choose(self, deadline, excluded=()):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not self.lock.acquire(timeout=remaining):
-            raise ProxyUnavailable('proxy selection deadline reached')
-        try:
-            now = time.monotonic()
-            if now >= deadline:
-                raise ProxyUnavailable('proxy selection deadline reached')
-            choices = self._usable(excluded)
-            age = float('inf') if self.checked_at is None else now - self.checked_at
-            if age >= self.ttl or (not choices and age >= 5.0) or (excluded and not choices):
-                self._refresh(deadline)
+    def choose(self, deadline, excluded=(), cancelled=lambda: False):
+        """One shared health check, cancellable; callers may wait for recovery."""
+        with self.changed:
+            while True:
+                if cancelled():
+                    raise ProxyCancelled('client closed during proxy selection')
+                now = time.monotonic()
+                if now >= deadline:
+                    raise ProxyUnavailable('proxy selection deadline reached')
                 choices = self._usable(excluded)
-            if not choices or time.monotonic() >= deadline:
-                raise ProxyUnavailable('no healthy configured local proxy (7890, 7897)')
-            best = min(choices, key=choices.get)
-            # Avoid flapping on negligible differences; prefer a materially faster route.
-            if self.selected in choices and choices[self.selected] <= choices[best] + max(0.2, choices[best] * 0.2):
-                best = self.selected
-            if best != self.selected:
-                previous = self.selected[1] if self.selected else 'none'
-                self.selected = best
-                log(f'diagnostic: auto proxy selected port={best[1]} previous={previous}')
-            return best
-        finally:
-            self.lock.release()
+                age = float('inf') if self.checked_at is None else now - self.checked_at
+                if not self.pending and (age >= self.ttl or (not choices and age >= AUTO_RECHECK)):
+                    self._start_refresh(now)
+                    choices = self._usable(excluded)
+                if choices and (not self.pending or
+                                (self.probe_started is not None and now - self.probe_started >= AUTO_FAST_ROUTE_GRACE)):
+                    best = min(choices, key=choices.get)
+                    if self.selected in choices and choices[self.selected] <= choices[best] + max(0.2, choices[best] * 0.2):
+                        best = self.selected
+                    if best != self.selected:
+                        previous = self.selected[1] if self.selected else 'none'
+                        self.selected = best
+                        log(f'diagnostic: auto proxy selected port={best[1]} previous={previous}')
+                    return best
+                if not self.pending:
+                    raise ProxyUnavailable('no healthy configured local proxy (7890, 7897)')
+                self.changed.wait(min(0.1, max(0.0, deadline - time.monotonic())))
 
     def mark_failed(self, route):
-        with self.lock:
+        with self.changed:
             self.samples.pop(route, None)
-            self.failed_until[route] = time.monotonic() + 15.0
-            log(f'diagnostic: auto proxy network failure port={route[1]}; cooldown=15s')
+            self.failures[route] = 'connect_failure'
+            self.failed_until[route] = time.monotonic() + AUTO_RECHECK
+            if route in self.pending:
+                token, _ = self.pending[route]
+                self.pending[route] = (token, False)
+            if not self.samples:
+                self.checked_at = None
+            log(f'diagnostic: auto proxy network failure port={route[1]}; cooldown={AUTO_RECHECK:g}s')
+            self.changed.notify_all()
+
+
+def wait_for_proxy(pool, deadline, cancelled, cport='?'):
+    """Bounded, pre-send recovery wait. No model calls are made here."""
+    reported = False
+    while True:
+        if cancelled():
+            raise ProxyCancelled('client closed during proxy recovery')
+        if time.monotonic() >= deadline:
+            raise ProxyUnavailable('proxy recovery deadline reached')
+        try:
+            route = pool.choose(deadline, cancelled=cancelled)
+            if reported:
+                log(f'[{cport}] diagnostic: auto proxy recovered port={route[1]}')
+            return route
+        except ProxyUnavailable:
+            if not reported:
+                log(f'[{cport}] diagnostic: waiting for local proxy recovery')
+                reported = True
+            end = min(deadline, time.monotonic() + 0.5)
+            while time.monotonic() < end:
+                if cancelled():
+                    raise ProxyCancelled('client closed during proxy recovery')
+                time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
 
 def upstream_connection(timeout, proxy_route=None):
@@ -638,15 +702,19 @@ def sniff_sse_prefix(data):
 
 
 def mark_sse(headers):
-    return dict({k: v for k, v in headers.items() if k.lower() != "content-type"},
-                **{"Content-Type": "text/event-stream"})
+    result = ResponseHeaders({k: v for k, v in headers.items() if k.lower() != "content-type"},
+                             **{"Content-Type": "text/event-stream"})
+    result.event_retry_after = getattr(headers, 'event_retry_after', 0.0)
+    return result
 
 
 def decoded_error_headers(headers):
     # Only used for an explicit pre-commit error when retries are exhausted.
     # A truncated compressed prefix would not be a valid compressed response.
     removed = HOP_BY_HOP | {"content-encoding", "content-md5", "digest", "content-digest", "repr-digest", "etag", "content-range"}
-    return {k: v for k, v in headers.items() if k.lower() not in removed}
+    result = ResponseHeaders({k: v for k, v in headers.items() if k.lower() not in removed})
+    result.event_retry_after = getattr(headers, 'event_retry_after', 0.0)
+    return result
 
 
 class StreamDiagnostic:
@@ -678,9 +746,12 @@ class StreamDiagnostic:
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cport="?",
-            stream_idle_timeout=None, proxy_route=None):
+            stream_idle_timeout=None, proxy_route=None, network_deadline=None):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
-    connect_timeout = min(timeout, max(0.05, commit_by - time.monotonic()))
+    connect_by = min(commit_by, network_deadline) if network_deadline is not None else commit_by
+    if network_deadline is not None and time.monotonic() >= network_deadline:
+        return "passthrough", 503, {"Content-Type": "text/plain", "Retry-After": AUTO_LOCAL_RETRY_AFTER}, b"relay: local proxy recovery deadline reached\n", None, "proxy recovery deadline"
+    connect_timeout = min(timeout, max(0.05, connect_by - time.monotonic()))
     conn = (upstream_connection(min(connect_timeout, AUTO_PROBE_TIMEOUT), proxy_route)
             if proxy_route is not None else upstream_connection(connect_timeout))
     watch = ConnectionWatch(conn, cancelled, commit_by)
@@ -704,11 +775,13 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
         if proxy_route is not None:
             if watch.reason or cancelled() or time.monotonic() >= commit_by:
                 raise OSError(watch.reason or "cancelled or deadline")
+            if network_deadline is not None and time.monotonic() >= network_deadline:
+                return "passthrough", 503, {"Content-Type": "text/plain", "Retry-After": AUTO_LOCAL_RETRY_AFTER}, b"relay: local proxy recovery deadline reached\n", None, "proxy recovery deadline"
             conn.sock.settimeout(min(timeout, max(0.05, commit_by - time.monotonic())))
         conn.request("POST", path, body=body, headers=headers)
         conn.sock = WatchedSocket(conn.sock, watch, timeout)
         resp = conn.getresponse()
-        response_headers = dict(resp.getheaders())
+        response_headers = ResponseHeaders(resp.getheaders())
         if resp.status != 200:
             data = resp.read()
             _, encoding, _ = response_metadata(response_headers)
@@ -717,6 +790,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                 doc = json.loads(raw_error)
                 error = doc.get("error", doc) if isinstance(doc, dict) else {}
                 category = error_category(error)
+                response_headers.event_retry_after = event_retry_delay(raw_error)
             except Exception:
                 category = "unclassified"
             # Never replay quota, authentication, policy, generic rate-limit,
@@ -788,6 +862,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                         continue
                     verdict, info = classify_event(payload)
                     if verdict == "retry":
+                        response_headers.event_retry_after = event_retry_delay(payload)
                         if encoding not in ("", "identity"):
                             return "retry", 200, decoded_error_headers(response_headers), bytes(decoded), None, info
                         return "retry", 200, response_headers, bytes(prelude), None, info
@@ -925,7 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
         last = None
         pool = getattr(ARGS, 'proxy_pool', None)
         proxy_route = None
-        excluded = set()
+        network_deadline = min(deadline, time.monotonic() + AUTO_RECOVERY_WAIT)
         sent_upstream = False
         while True:
             if self._client_gone():
@@ -941,10 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if pool is not None and proxy_route is None:
                 try:
-                    proxy_route = pool.choose(deadline, excluded)
+                    proxy_route = wait_for_proxy(pool, network_deadline, self._client_gone, cport)
+                except ProxyCancelled:
+                    log(f"[{cport}] diagnostic: proxy recovery cancelled (client gone)")
+                    return
                 except ProxyUnavailable as exc:
-                    log(f"[{cport}] diagnostic: {exc}; no direct fallback")
-                    self._send_simple(503, {"Content-Type": "text/plain"}, b"relay: no healthy local proxy (7890, 7897)\n")
+                    self._local_proxy_failure(cport, exc)
                     return
                 if self._client_gone():
                     return
@@ -955,6 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
                 min(deadline, time.monotonic() + ARGS.commit_deadline), self._client_gone, cport,
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
                 proxy_route=proxy_route,
+                network_deadline=network_deadline if pool is not None and not sent_upstream else None,
             )
             if mode == "stream":
                 log(f"[{cport}] attempt {attempt_no}: ok, streaming")
@@ -965,7 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_simple(status, resp_headers, prelude)
                 return
             last = (status, resp_headers, prelude)
-            log(f"[{cport}] attempt {attempt_no}: retryable ({resp})")
+            log(f"[{cport}] attempt {attempt_no}: retryable ({resp}) retry_after_s={retry_after(resp_headers):.1f}")
             if status:
                 sent_upstream = True
             if mode == "proxy_retry" and pool is not None:
@@ -976,11 +1054,13 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"[{cport}] diagnostic: pinned proxy failed; not replayed via another proxy")
                     self._retry_failure(*last)
                     return
-                excluded.add(proxy_route)
                 proxy_route = None
-                if len(excluded) >= len(pool.routes):
-                    self._retry_failure(*last)
+                if attempt_no >= ARGS.max_attempts or time.monotonic() >= network_deadline:
+                    self._local_proxy_failure(cport, "proxy recovery budget exhausted")
                     return
+                # No POST has been sent: allow either port to recover after
+                # the shared network cooldown. Keep the existing attempt cap.
+                continue
             if attempt_no >= ARGS.max_attempts or time.monotonic() >= deadline:
                 reason = "attempt-limit" if attempt_no >= ARGS.max_attempts else "total-budget"
                 log(f"[{cport}] giving up after {attempt_no} attempts reason={reason}")
@@ -999,6 +1079,12 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"[{cport}] abandoning retries after {attempt_no} attempts (client gone)")
                     return
                 time.sleep(min(0.1, max(0, end - time.monotonic())))
+
+    def _local_proxy_failure(self, cport, reason):
+        log(f"[{cport}] diagnostic: {reason}; no direct fallback")
+        if not self._client_gone():
+            self._send_simple(503, {"Content-Type": "text/plain", "Retry-After": AUTO_LOCAL_RETRY_AFTER},
+                              b"relay: no healthy local proxy (7890, 7897)\n")
 
     def _retry_failure(self, status, headers, body):
         if status:
@@ -1024,10 +1110,11 @@ class Handler(BaseHTTPRequestHandler):
             if pool is None:
                 conn = upstream_connection(ARGS.timeout)
             else:
-                deadline = time.monotonic() + min(ARGS.timeout, ARGS.total_budget)
-                excluded = set()
+                deadline = time.monotonic() + min(ARGS.timeout, ARGS.total_budget, AUTO_RECOVERY_WAIT)
+                connection_attempts = 0
                 while True:
-                    route = pool.choose(deadline, excluded)
+                    route = wait_for_proxy(pool, deadline, self._client_gone, self.client_address[1])
+                    connection_attempts += 1
                     if self._client_gone():
                         return
                     conn = upstream_connection(min(AUTO_PROBE_TIMEOUT, max(0.05, deadline - time.monotonic())), route)
@@ -1041,12 +1128,13 @@ class Handler(BaseHTTPRequestHandler):
                         if not proxy_connect_failure(exc):
                             raise
                         pool.mark_failed(route)
-                        excluded.add(route)
-                        if len(excluded) >= len(pool.routes):
-                            raise ProxyUnavailable('no healthy configured local proxy (7890, 7897)') from exc
+                        if connection_attempts >= ARGS.max_attempts or time.monotonic() >= deadline:
+                            raise ProxyUnavailable('proxy recovery budget exhausted') from exc
                         continue
                     if self._client_gone():
                         return
+                    if time.monotonic() >= deadline:
+                        raise ProxyUnavailable('proxy recovery deadline reached')
                     conn.sock.settimeout(ARGS.timeout)
                     log(f"[{self.client_address[1]}] diagnostic: request proxy_port={route[1]}")
                     break
@@ -1057,9 +1145,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_simple(resp.status, dict(resp.getheaders()), data)
             log(f"[{self.client_address[1]}] {self.command} {path} -> {resp.status} "
                 f"{len(data)}B in {time.time() - started:.1f}s")
+        except ProxyCancelled:
+            log(f"[{self.client_address[1]}] diagnostic: proxy recovery cancelled (client gone)")
         except ProxyUnavailable as exc:
-            log(f"[{self.client_address[1]}] diagnostic: {exc}; no direct fallback")
-            self._send_simple(503, {"Content-Type": "text/plain"}, b"relay: no healthy local proxy (7890, 7897)\n")
+            self._local_proxy_failure(self.client_address[1], exc)
         except Exception as exc:  # noqa: BLE001
             log(f"[{self.client_address[1]}] {self.command} {path} -> error {exc!r}")
             self._send_simple(502, {"Content-Type": "text/plain"}, f"relay: {exc}\n".encode())
@@ -1230,7 +1319,7 @@ def main():
         ARGS.proxy = (host, int(port or 80))
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log("diagnostic: response-compat v6 (auto proxy health and V5 retry guard)")
+    log("diagnostic: response-compat v6.1 (bounded proxy recovery; conservative retry guard)")
     log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True

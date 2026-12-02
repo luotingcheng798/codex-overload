@@ -163,10 +163,100 @@ class AutoProxyRequestTests(unittest.TestCase):
 
     def test_no_healthy_route_never_attempts_post(self):
         self.pool.choose.side_effect = relay.ProxyUnavailable('no healthy configured local proxy')
-        status, body, routes = self.request([])
+        with mock.patch.object(relay, 'AUTO_RECOVERY_WAIT', 0.15):
+            status, body, routes = self.request([])
         self.assertEqual(status, 503)
         self.assertIn(b'no healthy local proxy', body)
         self.assertEqual(routes, [])
+
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        relay.ARGS = types.SimpleNamespace(log='')
+        p = mock.patch.object(relay, 'AUTO_RECHECK', 0.04)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(relay, 'AUTO_FAST_ROUTE_GRACE', 0.12)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pool(self, probe):
+        return relay.AutoProxyPool('example.invalid', 443, probe)
+
+    def test_same_route_recovers_without_a_model_request(self):
+        start = time.monotonic()
+        def probe(host, port, route, timeout):
+            if route == R1 and time.monotonic() - start > 0.1:
+                return 0.1
+            raise ConnectionRefusedError()
+        self.assertEqual(relay.wait_for_proxy(self.pool(probe), start + 2, lambda: False), R1)
+
+    def test_outage_wait_is_bounded(self):
+        def probe(*args):
+            raise ConnectionRefusedError()
+        start = time.monotonic()
+        with self.assertRaises(relay.ProxyUnavailable):
+            relay.wait_for_proxy(self.pool(probe), start + 0.2, lambda: False)
+        self.assertLess(time.monotonic() - start, 0.8)
+
+    def test_client_cancellation_interrupts_recovery(self):
+        cancel, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def probe(*args):
+            release.wait(2)
+            return 0.1
+        timer = threading.Timer(0.1, cancel.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        start = time.monotonic()
+        with self.assertRaises(relay.ProxyCancelled):
+            relay.wait_for_proxy(self.pool(probe), start + 3, cancel.is_set)
+        self.assertLess(time.monotonic() - start, 0.8)
+
+    def test_concurrent_requests_share_probes(self):
+        calls, results = [], []
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def probe(host, port, route, timeout):
+            calls.append(route)
+            release.wait(2)
+            return 0.1 if route == R1 else 0.5
+        pool = self.pool(probe)
+        workers = [threading.Thread(target=lambda: results.append(
+            relay.wait_for_proxy(pool, time.monotonic() + 3, lambda: False))) for _ in range(8)]
+        for worker in workers:
+            worker.start()
+        time.sleep(0.1)
+        release.set()
+        for worker in workers:
+            worker.join(3)
+        self.assertCountEqual(calls, [R0, R1])
+        self.assertEqual(results, [R1] * 8)
+
+    def test_slow_secondary_does_not_block_healthy_route(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def probe(host, port, route, timeout):
+            if route == R0:
+                release.wait(2)
+                raise TimeoutError()
+            return 0.1
+        start = time.monotonic()
+        route = self.pool(probe).choose(start + 2)
+        self.assertEqual(route, R1)
+        self.assertLess(time.monotonic() - start, 0.8)
+
+    def test_retry_after_milliseconds_and_malformed_hints(self):
+        headers = relay.ResponseHeaders({'Retry-After': '2', 'Retry-After-MS': '2500'})
+        headers.event_retry_after = 4
+        self.assertEqual(relay.retry_after(headers), 4)
+        self.assertEqual(relay.retry_after({'Retry-After': 'nan'}), 0)
+        self.assertEqual(relay.retry_after({'Retry-After': {}}), 0)
+        self.assertEqual(relay.event_retry_delay(b'{"response":{"error":{"headers":{"Retry-After-MS":8000}}}}'), 8)
+        self.assertEqual(relay.event_retry_delay(b'bad'), 0)
+        self.assertEqual(relay.retry_after(relay.mark_sse(headers)), 4)
+        self.assertEqual(relay.retry_after(relay.decoded_error_headers(headers)), 4)
 
 
 if __name__ == '__main__':
