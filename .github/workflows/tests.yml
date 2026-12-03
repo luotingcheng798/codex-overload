@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+    branches: [main, v8-fast-fail]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  python-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.13"]
+    runs-on: \${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: \${{ matrix.python-version }}
+      - name: Compile
+        run: python -m py_compile relay/relay.py relay/identity.py tests/test_relay.py
+      - name: Run tests
+        run: python -m unittest discover -s tests -v

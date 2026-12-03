@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import hashlib
 import gzip
+import zlib
 import http.client
 import importlib.util
 import io
@@ -58,6 +59,90 @@ def event(value):
     return b'data: ' + json.dumps(value).encode() + b'\n\n'
 
 
+
+
+
+
+class RequestTelemetryTests(unittest.TestCase):
+    def test_identical_requests_are_observed_but_never_suppressed(self):
+        tracker = relay.RequestTelemetry(duplicate_window=30)
+        first = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"same"}')
+        second = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"same"}')
+        self.assertEqual(first["duplicate_count"], 0)
+        self.assertEqual(second["duplicate_count"], 1)
+        self.assertEqual(second["duplicate_inflight"], 1)
+        self.assertEqual(second["model_inflight"], 2)
+        self.assertEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(tracker.snapshot("gpt-6-astra"), 2)
+        self.assertEqual(tracker.finish(first), 1)
+        self.assertEqual(tracker.finish(second), 0)
+        self.assertEqual(tracker.snapshot("gpt-6-astra"), 0)
+        self.assertEqual(tracker.inflight_fingerprints, {})
+
+    def test_different_bodies_have_different_fingerprints(self):
+        tracker = relay.RequestTelemetry(duplicate_window=30)
+        first = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"one"}')
+        second = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"two"}')
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(second["duplicate_count"], 0)
+        tracker.finish(first)
+        tracker.finish(second)
+
+    def test_duplicate_window_expires_old_fingerprint(self):
+        tracker = relay.RequestTelemetry(duplicate_window=0.01)
+        first = tracker.begin("gpt-6-astra", b"same")
+        tracker.finish(first)
+        time.sleep(0.02)
+        second = tracker.begin("gpt-6-astra", b"same")
+        self.assertEqual(second["duplicate_count"], 0)
+        tracker.finish(second)
+
+    def test_telemetry_stores_only_hash_not_request_body(self):
+        secret = b"private-tool-output-do-not-log"
+        tracker = relay.RequestTelemetry()
+        token = tracker.begin("gpt-6-astra", secret)
+        self.assertNotIn("body", token)
+        self.assertNotIn(secret, repr(token).encode())
+        self.assertEqual(len(token["fingerprint"]), 16)
+        tracker.finish(token)
+
+    def test_concurrency_is_tracked_per_model(self):
+        tracker = relay.RequestTelemetry()
+        a = tracker.begin("gpt-6-astra", b"a")
+        b = tracker.begin("gpt-6-astra", b"b")
+        c = tracker.begin("gpt-6.2-astra", b"c")
+        self.assertEqual(b["model_inflight"], 2)
+        self.assertEqual(c["model_inflight"], 1)
+        tracker.finish(a)
+        tracker.finish(b)
+        tracker.finish(c)
+
+class RequestModelInspectionTests(unittest.TestCase):
+    def test_reads_model_from_identity_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "identity"})
+        self.assertEqual(relay.request_model(handler, b'{"model":"gpt-6.2-astra"}'), "gpt-6.2-astra")
+
+    def test_reads_model_from_gzip_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "gzip"})
+        body = gzip.compress(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(relay.request_model(handler, body), "gpt-6.2-astra")
+
+    def test_reads_model_from_deflate_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "deflate"})
+        body = zlib.compress(b'{"model":"gpt-6-astra"}')
+        self.assertEqual(relay.request_model(handler, body), "gpt-6-astra")
+
+    def test_unsupported_or_invalid_compression_returns_unknown(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "br"})
+        self.assertEqual(relay.request_model(handler, b"compressed"), "__unknown__")
+
+    def test_unknown_model_does_not_open_a_global_circuit(self):
+        breaker = relay.OverloadCircuitBreaker(30.0)
+        self.assertFalse(breaker.record_overload("__unknown__", 330.0))
+        self.assertEqual(breaker.admit("gpt-6.2-astra"), ("closed", 0.0))
+        self.assertEqual(breaker.admit("__unknown__"), ("closed", 0.0))
+        self.assertEqual(breaker.retry_after_for("__unknown__"), 0.0)
+
 class RelayStartupTests(unittest.TestCase):
     def test_stream_idle_timeout_requires_positive_finite_seconds(self):
         for value in ('0', '-1', 'nan', 'inf', '-inf'):
@@ -97,15 +182,105 @@ class RelayTests(unittest.TestCase):
             upstream_host='127.0.0.1', upstream_port=self.upstream.server_port,
             upstream_scheme='http', upstream_prefix='', proxy=None, log='',
             total_budget=3, max_attempts=1, timeout=2, commit_deadline=2,
-            backoff_max=0, backoff_base=0, identity_key=b'', relay_digest='')
+            backoff_max=0, backoff_base=0, identity_key=b'', relay_digest='',
+            overload_mode='retry', overload_short_retry_max=15.0,
+            overload_circuit_default=30.0, overload_breaker=relay.OverloadCircuitBreaker(30.0),
+            fixed_proxy_guard=None, warn_tool_output_bytes=1048576, warn_tool_schema_bytes=262144)
 
-    def request(self):
+    def request(self, body=b'{}'):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
-        conn.request('POST', '/responses', b'{}')
+        conn.request('POST', '/responses', body)
         resp = conn.getresponse()
         result = resp.status, dict(resp.getheaders()), resp.read()
         conn.close()
         return result
+
+    def test_v8_fast_fails_long_server_overload_without_forwarding_upstream_retry_after(self):
+        relay.ARGS.overload_mode = 'fast-fail'
+        payload = event({'type': 'error', 'error': {
+            'code': 'server_is_overloaded',
+            'headers': {'retry-after': '355', 'retry-after-ms': '355000'}
+        }})
+        MockUpstream.queued = [(200, 'text/event-stream', payload)]
+        started = time.monotonic()
+        status, headers, body = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Type'), 'text/event-stream')
+        self.assertIn(b'server_is_overloaded', body)
+        self.assertIn(b'server_retry_after=355.0s', body)
+        self.assertNotIn('Retry-After', headers)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(MockUpstream.calls, 1)
+
+    def test_v8_policy_capacity_unavailable_uses_same_fast_fail_path(self):
+        relay.ARGS.overload_mode = 'fast-fail'
+        payload = event({'type': 'response.failed', 'response': {'error': {
+            'code': 'policy_capacity_unavailable',
+            'headers': {'retry-after': '320'}
+        }}})
+        MockUpstream.queued = [(200, 'text/event-stream', payload)]
+        status, headers, body = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Type'), 'text/event-stream')
+        self.assertIn(b'server_is_overloaded', body)
+        self.assertNotIn('Retry-After', headers)
+        self.assertEqual(MockUpstream.calls, 1)
+
+    def test_v8_model_circuit_blocks_repeated_upstream_posts_but_not_other_models(self):
+        relay.ARGS.overload_mode = 'fast-fail'
+        refused = event({'type': 'error', 'error': {
+            'code': 'server_is_overloaded', 'headers': {'retry-after': '355'}
+        }})
+        ok = event({'type': 'response.completed'})
+        MockUpstream.queued = [(200, 'text/event-stream', refused),
+                               (200, 'text/event-stream', ok)]
+        first = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(first[0], 200)
+        self.assertEqual(MockUpstream.calls, 1)
+        second = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(second[0], 200)
+        self.assertIn(b'circuit open', second[2])
+        self.assertEqual(MockUpstream.calls, 1)
+        third = self.request(b'{"model":"gpt-6-astra"}')
+        self.assertEqual((third[0], third[2]), (200, ok))
+        self.assertEqual(MockUpstream.calls, 2)
+
+    def test_v8_honors_one_short_pre_output_retry_then_clears_circuit_on_success(self):
+        relay.ARGS.overload_mode = 'fast-fail'
+        refused = event({'type': 'error', 'error': {
+            'code': 'server_is_overloaded', 'headers': {'retry-after-ms': '50'}
+        }})
+        ok = event({'type': 'response.completed'})
+        MockUpstream.queued = [(200, 'text/event-stream', refused),
+                               (200, 'text/event-stream', ok)]
+        started = time.monotonic()
+        status, _, body = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual((status, body, MockUpstream.calls), (200, ok, 2))
+        self.assertLess(time.monotonic() - started, 1.0)
+        state, remaining = relay.ARGS.overload_breaker.admit('gpt-6.2-astra')
+        self.assertEqual((state, remaining), ('closed', 0.0))
+
+    def test_v8_cross_model_overload_is_diagnosed_without_claiming_account_cause(self):
+        breaker = relay.OverloadCircuitBreaker(30.0)
+        self.assertFalse(breaker.record_overload('__unknown__', 355.0))
+        self.assertFalse(breaker.record_overload('gpt-6.2-astra', 355.0))
+        self.assertTrue(breaker.record_overload('gpt-6-astra', 355.0))
+
+    def test_fixed_proxy_health_shares_failed_probe_during_cooldown(self):
+        guard = relay.FixedProxyHealth('127.0.0.1', 7890, 'chatgpt.com', 443, ttl=5, timeout=1, cooldown=1)
+        with mock.patch.object(relay, 'probe_proxy', side_effect=ConnectionRefusedError) as probe:
+            with self.assertRaises(relay.ProxyUnavailable):
+                guard.ensure(time.monotonic() + 2)
+            with self.assertRaises(relay.ProxyUnavailable):
+                guard.ensure(time.monotonic() + 2)
+        self.assertEqual(probe.call_count, 1)
+
+    def test_fixed_proxy_health_caches_successful_tls_probe(self):
+        guard = relay.FixedProxyHealth('127.0.0.1', 7890, 'chatgpt.com', 443, ttl=5, timeout=1, cooldown=1)
+        with mock.patch.object(relay, 'probe_proxy', return_value=0.01) as probe:
+            guard.ensure(time.monotonic() + 2)
+            guard.ensure(time.monotonic() + 2)
+        self.assertEqual(probe.call_count, 1)
 
     def test_retries_overload_before_output(self):
         overload = event({'type': 'error', 'error': {'code': 'server_is_overloaded'}})

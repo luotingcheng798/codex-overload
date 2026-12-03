@@ -24,6 +24,28 @@
 
 This fork merges upstream `1910d4e` (large SSE echoes, retry hints, terminal diagnostics and dashboard), retaining the V6.1 local proxy recovery option. Windows: install with `-Proxy auto` for local ports 7890/7897, or keep an explicit proxy. See [automatic proxy recovery](docs/auto-proxy.md). Retry attempts remain capped at 5 and the total budget at 120 seconds. The relay does not bypass rate, quota or access restrictions and never replays an ambiguous or committed POST.
 
+## V8.1 · request fingerprint and concurrency diagnostics
+
+V8.1 adds privacy-preserving request telemetry. It calculates a truncated SHA-256 fingerprint of each Responses request body, counts identical fingerprints seen within a 30-second window, and tracks in-flight requests per model. Logs show only the fingerprint, duplicate count, in-flight duplicate count, model name, per-model concurrency count and duration—not request bodies, tool arguments, credentials or response text. The relay separately logs when an upstream POST is actually sent and when a request is rejected locally by the circuit.
+
+**Important:** duplicate detection is observe-only. It does not drop, merge, replay, delay or rewrite requests. Identical request bodies can still represent legitimate client behavior; telemetry is collected to establish whether the client is retrying or issuing parallel work before any future concurrency policy is considered.
+
+The existing per-model circuit remains the only request suppression mechanism, and it acts only after an explicit upstream capacity refusal. When a circuit is open, the relay rejects locally without sending another upstream POST. Different model IDs remain independent. Unknown model IDs do not share a global circuit.
+
+## V8 preview · fast-fail and account-route diagnostics
+
+V8 keeps the built-in OpenAI provider and the configured single proxy. It does not switch accounts, change credentials, select another model, rotate to a second proxy, or fall back to a direct connection.
+
+- **Fast-fail on long capacity advice.** An explicit pre-output overload with a server wait above 15 seconds is converted to a synthetic HTTP 200 SSE error event using the official server_is_overloaded code, but without the upstream Retry-After. Codex therefore surfaces the capacity error immediately instead of sleeping for the upstream 300–375 second deadline.
+- **One short retry.** A pre-output overload with a positive server hint of 15 seconds or less may be retried once. A second refusal fast-fails.
+- **Per-model circuit breaker.** Repeated requests for a model during its server-advised cooldown are rejected locally; they are not sent upstream. Other models remain independently testable. After cooldown, one half-open request probes recovery.
+- **Cross-model evidence.** Overloads on two distinct models within 60 seconds are logged as a possible account/route-wide incident, not as proof of an account restriction.
+- **Fixed-proxy guard.** For an explicit loopback proxy such as 127.0.0.1:7890, concurrent requests share a TLS-only health probe and a short failure cooldown. No 7897 rotation or direct fallback is performed.
+- **Size-only telemetry.** Large tool-output and tool-schema estimates are warned about; request bodies, credentials and tool definitions are never rewritten.
+
+The synthetic SSE event retains the official server_is_overloaded classification but deliberately omits the upstream Retry-After. OpenAI's Codex retry policy treats this server-directed error without a retry deadline as terminal, so it surfaces the error immediately. Requests made during the local circuit window are answered locally and do not reach the upstream. V8 cannot make the upstream admit a request sooner, restore account-side routing, or guarantee a successful model response.
+
+The compatibility mode --overload-mode retry retains the V7 retry behavior. The default is fast-fail.
 ## Update · November 30, 2026: large tool echoes
 
 [Issue #9](https://github.com/NewBeeM4n/codex-overload-fix/issues/9) identified large setup echoes forcing early forwarding and disabling later diagnostics. The relay now buffers up to 1 MiB before a conservative cap commit, resumes diagnostics after oversized events, and honors retry delays inside overload events. The dashboard shows request/tool size maxima and stream endings. A reported 194 KB pass / 271 KB refusal is not a universal threshold; reducing unused connectors may help, while a new conversation alone does not remove tool definitions. See [behavior, limits and evidence](docs/large-tool-echoes.md).
