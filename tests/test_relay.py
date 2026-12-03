@@ -119,10 +119,11 @@ class RelayTests(unittest.TestCase):
         MockUpstream.queued = [(200, 'text/event-stream', payload)]
         started = time.monotonic()
         status, headers, body = self.request(b'{"model":"gpt-6.2-astra"}')
-        self.assertEqual(status, 503)
-        self.assertIn(b'relay_upstream_overload_fast_fail', body)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Type'), 'text/event-stream')
+        self.assertIn(b'server_is_overloaded', body)
         self.assertIn(b'server_retry_after=355.0s', body)
-        self.assertEqual(headers.get('Retry-After'), '0')
+        self.assertNotIn('Retry-After', headers)
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(MockUpstream.calls, 1)
 
@@ -135,10 +136,10 @@ class RelayTests(unittest.TestCase):
         MockUpstream.queued = [(200, 'text/event-stream', refused),
                                (200, 'text/event-stream', ok)]
         first = self.request(b'{"model":"gpt-6.2-astra"}')
-        self.assertEqual(first[0], 503)
+        self.assertEqual(first[0], 200)
         self.assertEqual(MockUpstream.calls, 1)
         second = self.request(b'{"model":"gpt-6.2-astra"}')
-        self.assertEqual(second[0], 503)
+        self.assertEqual(second[0], 200)
         self.assertIn(b'circuit open', second[2])
         self.assertEqual(MockUpstream.calls, 1)
         third = self.request(b'{"model":"gpt-6-astra"}')

@@ -1347,18 +1347,19 @@ class Handler(BaseHTTPRequestHandler):
                    "model=%s server_retry_after=%.1fs local_cooldown_remaining=%.1fs reason=%s. "
                    "The request was not replayed by the relay." %
                    (model_label, server_delay, remaining, reason))
-        payload = json.dumps({"error": {
-            "code": "relay_upstream_overload_fast_fail",
+        event = {"type": "error", "error": {
+            "code": "server_is_overloaded",
             "message": message
-        }}).encode("utf-8")
+        }}
+        payload = b"data: " + json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n\n"
         log(f"[{cport}] local fast-fail: explicit upstream overload model={model_label} "
             f"server_retry_after={server_delay:.1f}s cooldown_remaining={remaining:.1f}s "
-            f"reason={reason}; no upstream Retry-After forwarded")
+            f"reason={reason}; original Retry-After removed; no upstream replay")
         if not self._client_gone():
-            # A local zero-second hint avoids the upstream's multi-minute Retry-After.
-            # Codex may retry a few times, but the per-model circuit blocks upstream POSTs.
-            self._send_simple(503, {"Content-Type": "application/json", "Cache-Control": "no-store",
-                                    "Retry-After": "0", "X-Codex-Relay-Reason": "upstream-overload-fast-fail"}, payload)
+            # Keep the official overload error type but remove the server-directed delay.
+            # Codex treats ServerOverloaded without Retry-After as terminal, so it fails fast.
+            self._send_simple(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache",
+                                  "X-Codex-Relay-Reason": "upstream-overload-fast-fail"}, payload)
 
     def _retry_failure(self, status, headers, body):
         if status:

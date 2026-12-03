@@ -28,14 +28,14 @@ This fork merges upstream `1910d4e` (large SSE echoes, retry hints, terminal dia
 
 V8 keeps the built-in OpenAI provider and the configured single proxy. It does not switch accounts, change credentials, select another model, rotate to a second proxy, or fall back to a direct connection.
 
-- **Fast-fail on long capacity advice.** An explicit pre-output overload with a server wait above 15 seconds is converted to a local HTTP 503 with a relay-specific error code and a local Retry-After of zero. The original server-directed wait is recorded locally. Codex therefore does not sleep for the upstream 300–375 second deadline.
+- **Fast-fail on long capacity advice.** An explicit pre-output overload with a server wait above 15 seconds is converted to a synthetic HTTP 200 SSE error event using the official server_is_overloaded code, but without the upstream Retry-After. Codex therefore surfaces the capacity error immediately instead of sleeping for the upstream 300–375 second deadline.
 - **One short retry.** A pre-output overload with a positive server hint of 15 seconds or less may be retried once. A second refusal fast-fails.
 - **Per-model circuit breaker.** Repeated requests for a model during its server-advised cooldown are rejected locally; they are not sent upstream. Other models remain independently testable. After cooldown, one half-open request probes recovery.
 - **Cross-model evidence.** Overloads on two distinct models within 60 seconds are logged as a possible account/route-wide incident, not as proof of an account restriction.
 - **Fixed-proxy guard.** For an explicit loopback proxy such as 127.0.0.1:7890, concurrent requests share a TLS-only health probe and a short failure cooldown. No 7897 rotation or direct fallback is performed.
 - **Size-only telemetry.** Large tool-output and tool-schema estimates are warned about; request bodies, credentials and tool definitions are never rewritten.
 
-The synthetic 503 is intentionally not labelled server_is_overloaded. It carries only a local Retry-After: 0, not the upstream 300–375 second delay. Codex may retry the local circuit a few times, but those retries do not reach the upstream. V8 cannot make the upstream admit a request sooner, restore account-side routing, or guarantee a successful model response. It makes the failure visible sooner and prevents repeated upstream POSTs during the cooldown.
+The synthetic SSE event retains the official server_is_overloaded classification but deliberately omits the upstream Retry-After. OpenAI's Codex retry policy treats this server-directed error without a retry deadline as terminal, so it surfaces the error immediately. Requests made during the local circuit window are answered locally and do not reach the upstream. V8 cannot make the upstream admit a request sooner, restore account-side routing, or guarantee a successful model response.
 
 The compatibility mode --overload-mode retry retains the V7 retry behavior. The default is fast-fail.
 ## Update · November 30, 2026: large tool echoes
