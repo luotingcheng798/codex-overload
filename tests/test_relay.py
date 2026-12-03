@@ -61,6 +61,60 @@ def event(value):
 
 
 
+
+
+class RequestTelemetryTests(unittest.TestCase):
+    def test_identical_requests_are_observed_but_never_suppressed(self):
+        tracker = relay.RequestTelemetry(duplicate_window=30)
+        first = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"same"}')
+        second = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"same"}')
+        self.assertEqual(first["duplicate_count"], 0)
+        self.assertEqual(second["duplicate_count"], 1)
+        self.assertEqual(second["model_inflight"], 2)
+        self.assertEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(tracker.snapshot("gpt-6-astra"), 2)
+        self.assertEqual(tracker.finish(first), 1)
+        self.assertEqual(tracker.finish(second), 0)
+        self.assertEqual(tracker.snapshot("gpt-6-astra"), 0)
+
+    def test_different_bodies_have_different_fingerprints(self):
+        tracker = relay.RequestTelemetry(duplicate_window=30)
+        first = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"one"}')
+        second = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"two"}')
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(second["duplicate_count"], 0)
+        tracker.finish(first)
+        tracker.finish(second)
+
+    def test_duplicate_window_expires_old_fingerprint(self):
+        tracker = relay.RequestTelemetry(duplicate_window=0.01)
+        first = tracker.begin("gpt-6-astra", b"same")
+        tracker.finish(first)
+        time.sleep(0.02)
+        second = tracker.begin("gpt-6-astra", b"same")
+        self.assertEqual(second["duplicate_count"], 0)
+        tracker.finish(second)
+
+    def test_telemetry_stores_only_hash_not_request_body(self):
+        secret = b"private-tool-output-do-not-log"
+        tracker = relay.RequestTelemetry()
+        token = tracker.begin("gpt-6-astra", secret)
+        self.assertNotIn("body", token)
+        self.assertNotIn(secret, repr(token).encode())
+        self.assertEqual(len(token["fingerprint"]), 16)
+        tracker.finish(token)
+
+    def test_concurrency_is_tracked_per_model(self):
+        tracker = relay.RequestTelemetry()
+        a = tracker.begin("gpt-6-astra", b"a")
+        b = tracker.begin("gpt-6-astra", b"b")
+        c = tracker.begin("gpt-6.2-astra", b"c")
+        self.assertEqual(b["model_inflight"], 2)
+        self.assertEqual(c["model_inflight"], 1)
+        tracker.finish(a)
+        tracker.finish(b)
+        tracker.finish(c)
+
 class RequestModelInspectionTests(unittest.TestCase):
     def test_reads_model_from_identity_json(self):
         handler = types.SimpleNamespace(headers={"Content-Encoding": "identity"})

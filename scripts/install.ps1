@@ -51,7 +51,7 @@ function Write-Warn2($msg){ Write-Host "  [!!] $msg" -ForegroundColor Yellow }
 Write-Host ""
 Write-Host "Codex Overload Fix - installer" -ForegroundColor Cyan
 Write-Host "-----------------------------" -ForegroundColor DarkGray
-Write-Step "Windows installer v8.0 (fast-fail; single-proxy guard; mode=$LaunchMode)"
+Write-Step "Windows installer v8.1 (request telemetry; fast-fail; single-proxy guard; mode=$LaunchMode)"
 
 # ---------------------------------------------------------------- locations
 $root      = Split-Path -Parent $PSScriptRoot
@@ -165,6 +165,7 @@ $argList = @(
     '--overload-mode fast-fail',
     '--overload-short-retry-max 15',
     '--overload-circuit-default 30',
+    '--request-duplicate-window 30',
     '--proxy-health-ttl 5',
     '--proxy-health-timeout 10',
     '--proxy-health-cooldown 5',

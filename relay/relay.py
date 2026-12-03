@@ -509,6 +509,67 @@ class FixedProxyHealth:
             (self.proxy_port, self.cooldown))
 
 
+
+
+class RequestTelemetry:
+    """Observe duplicate request fingerprints and per-model concurrency without blocking traffic."""
+    def __init__(self, duplicate_window=30.0, max_fingerprints=4096):
+        self.duplicate_window = duplicate_window
+        self.max_fingerprints = max_fingerprints
+        self.lock = threading.Lock()
+        self.recent = {}
+        self.inflight = {}
+        self.operations = 0
+
+    def begin(self, model, body):
+        now = time.monotonic()
+        model_key = model if isinstance(model, str) and model else "__unknown__"
+        fingerprint = hashlib.sha256(body).hexdigest()[:16]
+        with self.lock:
+            bucket = self.recent.setdefault(fingerprint, deque())
+            while bucket and now - bucket[0] > self.duplicate_window:
+                bucket.popleft()
+            duplicate_count = len(bucket)
+            bucket.append(now)
+            self.operations += 1
+            if self.operations % 128 == 0 or len(self.recent) > self.max_fingerprints:
+                cutoff = now - self.duplicate_window
+                for key in list(self.recent):
+                    entries = self.recent[key]
+                    while entries and entries[0] < cutoff:
+                        entries.popleft()
+                    if not entries:
+                        self.recent.pop(key, None)
+                while len(self.recent) > self.max_fingerprints:
+                    self.recent.pop(next(iter(self.recent)))
+            active = self.inflight.get(model_key, 0) + 1
+            self.inflight[model_key] = active
+        return {
+            "model": model_key,
+            "fingerprint": fingerprint,
+            "duplicate_count": duplicate_count,
+            "model_inflight": active,
+            "started": now,
+        }
+
+    def finish(self, token):
+        if not token:
+            return 0
+        model_key = token["model"]
+        with self.lock:
+            active = max(0, self.inflight.get(model_key, 1) - 1)
+            if active:
+                self.inflight[model_key] = active
+            else:
+                self.inflight.pop(model_key, None)
+            return active
+
+    def snapshot(self, model):
+        key = model if isinstance(model, str) and model else "__unknown__"
+        with self.lock:
+            return self.inflight.get(key, 0)
+
+
 class OverloadCircuitBreaker:
     """Per-model circuit breaker for explicit pre-output capacity refusals."""
     def __init__(self, default_cooldown=30.0):
@@ -1225,9 +1286,25 @@ class Handler(BaseHTTPRequestHandler):
             self._passthrough(upstream_path, headers, body)
             return
 
-        cport = self.client_address[1]
         model = request_model(self, body)
-        log(f"[{cport}] {self.command} {path} ({len(body)}B){analyze(self, body)}")
+        telemetry = getattr(ARGS, "request_telemetry", None)
+        request_info = telemetry.begin(model, body) if telemetry is not None else None
+        try:
+            self._proxy_responses(path, upstream_path, headers, body, model, request_info)
+        finally:
+            if telemetry is not None and request_info is not None:
+                active = telemetry.finish(request_info)
+                log(f"[{self.client_address[1]}] diagnostic: request finished model={model} "
+                    f"model_inflight_remaining={active} request_duration={time.monotonic() - request_info['started']:.1f}s")
+        return
+
+    def _proxy_responses(self, path, upstream_path, headers, body, model, request_info):
+        cport = self.client_address[1]
+        fp = request_info or {}
+        log(f"[{cport}] {self.command} {path} ({len(body)}B){analyze(self, body)} "
+            f"request_fp={fp.get('fingerprint', 'unavailable')} "
+            f"duplicate_30s={fp.get('duplicate_count', 0)} "
+            f"model_inflight={fp.get('model_inflight', 0)}")
         deadline = time.monotonic() + ARGS.total_budget
         breaker = getattr(ARGS, "overload_breaker", None)
         if breaker is not None:
@@ -1621,6 +1698,8 @@ def main():
                    help="fast-fail long server-directed capacity waits; retry preserves V7 behavior")
     p.add_argument("--overload-short-retry-max", type=positive_seconds, default=15.0)
     p.add_argument("--overload-circuit-default", type=positive_seconds, default=30.0)
+    p.add_argument("--request-duplicate-window", type=positive_seconds, default=30.0,
+                   help="observation window for identical request-body fingerprints; never blocks duplicates")
     p.add_argument("--proxy-health-ttl", type=positive_seconds, default=5.0)
     p.add_argument("--proxy-health-timeout", type=positive_seconds, default=10.0)
     p.add_argument("--proxy-health-cooldown", type=positive_seconds, default=5.0)
@@ -1663,10 +1742,12 @@ def main():
                 host, ARGS.proxy[1], ARGS.upstream_host, ARGS.upstream_port,
                 ARGS.proxy_health_ttl, ARGS.proxy_health_timeout, ARGS.proxy_health_cooldown)
     ARGS.overload_breaker = OverloadCircuitBreaker(ARGS.overload_circuit_default)
+    ARGS.request_telemetry = RequestTelemetry(ARGS.request_duplicate_window)
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
     log("diagnostic: response-compat v8 (per-model overload circuit; fast-fail long server waits; fixed-proxy health guard; size-only telemetry)")
     log(f"diagnostic: overload_mode={ARGS.overload_mode} short_retry_max={ARGS.overload_short_retry_max:g}s circuit_default={ARGS.overload_circuit_default:g}s")
+    log(f"diagnostic: request_telemetry duplicate_window={ARGS.request_duplicate_window:g}s action=observe-only; no request deduplication or suppression")
     log(f"diagnostic: fixed_proxy_health={'enabled' if getattr(ARGS, 'fixed_proxy_guard', None) else 'disabled'}; no direct fallback")
     log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")

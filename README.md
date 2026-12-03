@@ -24,6 +24,14 @@
 
 This fork merges upstream `1910d4e` (large SSE echoes, retry hints, terminal diagnostics and dashboard), retaining the V6.1 local proxy recovery option. Windows: install with `-Proxy auto` for local ports 7890/7897, or keep an explicit proxy. See [automatic proxy recovery](docs/auto-proxy.md). Retry attempts remain capped at 5 and the total budget at 120 seconds. The relay does not bypass rate, quota or access restrictions and never replays an ambiguous or committed POST.
 
+## V8.1 · request fingerprint and concurrency diagnostics
+
+V8.1 adds privacy-preserving request telemetry. It calculates a truncated SHA-256 fingerprint of each Responses request body, counts identical fingerprints seen within a 30-second window, and tracks in-flight requests per model. Logs show only the fingerprint, duplicate count, model name, concurrency count and duration—not request bodies, tool arguments, credentials or response text.
+
+**Important:** duplicate detection is observe-only. It does not drop, merge, replay, delay or rewrite requests. Identical request bodies can still represent legitimate client behavior; telemetry is collected to establish whether the client is retrying or issuing parallel work before any future concurrency policy is considered.
+
+The existing per-model circuit remains the only request suppression mechanism, and it acts only after an explicit upstream capacity refusal. When a circuit is open, the relay rejects locally without sending another upstream POST. Different model IDs remain independent. Unknown model IDs do not share a global circuit.
+
 ## V8 preview · fast-fail and account-route diagnostics
 
 V8 keeps the built-in OpenAI provider and the configured single proxy. It does not switch accounts, change credentials, select another model, rotate to a second proxy, or fall back to a direct connection.
