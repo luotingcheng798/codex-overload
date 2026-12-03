@@ -169,6 +169,7 @@ class RelayTests(unittest.TestCase):
         self.assertIn(b'server_is_overloaded', body)
         self.assertNotIn('Retry-After', headers)
         self.assertEqual(MockUpstream.calls, 1)
+
     def test_v8_model_circuit_blocks_repeated_upstream_posts_but_not_other_models(self):
         relay.ARGS.overload_mode = 'fast-fail'
         refused = event({'type': 'error', 'error': {
@@ -205,6 +206,7 @@ class RelayTests(unittest.TestCase):
 
     def test_v8_cross_model_overload_is_diagnosed_without_claiming_account_cause(self):
         breaker = relay.OverloadCircuitBreaker(30.0)
+        self.assertFalse(breaker.record_overload('__unknown__', 355.0))
         self.assertFalse(breaker.record_overload('gpt-6.2-astra', 355.0))
         self.assertTrue(breaker.record_overload('gpt-6-astra', 355.0))
 
