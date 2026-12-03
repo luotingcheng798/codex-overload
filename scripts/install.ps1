@@ -15,7 +15,6 @@
 .PARAMETER Proxy
     Upstream proxy, e.g. http://127.0.0.1:7890. V8 uses only the configured port;
     it does not rotate to 7897 or fall back to a direct connection.
-    covers chatgpt.com.
 
 .PARAMETER LaunchMode
     Auto: request WMI launch, then verify the watchdog actually survives.
@@ -35,7 +34,7 @@
 [CmdletBinding()]
 param(
     [int]$Port = 8787,
-    [string]$Proxy = "",
+    [string]$Proxy = "http://127.0.0.1:7890",
     [string]$StateDir = "",
     [ValidateSet("Auto", "Interactive")]
     [string]$LaunchMode = "Auto",

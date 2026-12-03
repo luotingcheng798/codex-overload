@@ -1245,6 +1245,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._local_proxy_failure(cport, exc)
                     return
                 if self._client_gone():
+                    if breaker is not None:
+                        breaker.release_probe(model)
                     return
                 log(f"[{cport}] diagnostic: request proxy_port={proxy_route[1]}")
             attempt_no += 1
@@ -1559,10 +1561,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--upstream", default="chatgpt.com/backend-api/codex")
-    p.add_argument("--proxy", default="", help="auto (local 7890/7897), or e.g. http://127.0.0.1:7897")
-    p.add_argument("--max-attempts", type=int, default=30)
-    p.add_argument("--total-budget", type=float, default=300.0)
-    p.add_argument("--backoff-base", type=float, default=1.0)
+    p.add_argument("--proxy", default="", help="one explicit HTTP proxy, e.g. http://127.0.0.1:7890; V8 does not rotate proxies")
+    p.add_argument("--max-attempts", type=int, default=5)
+    p.add_argument("--total-budget", type=float, default=120.0)
+    p.add_argument("--backoff-base", type=float, default=0.5)
     p.add_argument("--backoff-max", type=float, default=8.0)
     p.add_argument("--commit-deadline", type=float, default=120.0,
                    help="max seconds to hold the stream head while deciding to retry")
@@ -1611,10 +1613,7 @@ def main():
     )
     ARGS.proxy_pool = None
     if ARGS.proxy.lower() == 'auto':
-        if ARGS.upstream_scheme != 'https':
-            p.error('--proxy auto requires HTTPS upstream')
-        ARGS.proxy = 'auto'
-        ARGS.proxy_pool = AutoProxyPool(ARGS.upstream_host, ARGS.upstream_port)
+        p.error('--proxy auto is disabled in V8; configure one explicit proxy such as http://127.0.0.1:7890')
     elif ARGS.proxy:
         host, _, port = ARGS.proxy.replace("http://", "").partition(":")
         ARGS.proxy = (host, int(port or 80))
