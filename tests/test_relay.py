@@ -127,6 +127,19 @@ class RelayTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(MockUpstream.calls, 1)
 
+    def test_v8_policy_capacity_unavailable_uses_same_fast_fail_path(self):
+        relay.ARGS.overload_mode = 'fast-fail'
+        payload = event({'type': 'response.failed', 'response': {'error': {
+            'code': 'policy_capacity_unavailable',
+            'headers': {'retry-after': '320'}
+        }}})
+        MockUpstream.queued = [(200, 'text/event-stream', payload)]
+        status, headers, body = self.request(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Type'), 'text/event-stream')
+        self.assertIn(b'server_is_overloaded', body)
+        self.assertNotIn('Retry-After', headers)
+        self.assertEqual(MockUpstream.calls, 1)
     def test_v8_model_circuit_blocks_repeated_upstream_posts_but_not_other_models(self):
         relay.ARGS.overload_mode = 'fast-fail'
         refused = event({'type': 'error', 'error': {

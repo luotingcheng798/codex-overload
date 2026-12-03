@@ -53,7 +53,8 @@ HOP_BY_HOP = {
 
 OVERLOAD_CODES = {
     "server_overloaded",      # response.failed / response.error
-    "server_is_overloaded",   # bare {"type":"error"} event (observed on real traffic)
+    "server_is_overloaded",
+    "policy_capacity_unavailable",   # bare {"type":"error"} event (observed on real traffic)
     "service_unavailable_error",
     "flex_unavailable",
     "queue_full",
