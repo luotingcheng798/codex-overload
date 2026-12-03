@@ -15,6 +15,7 @@ contain response metadata and event types, not response text or credentials.
 import argparse
 import gzip
 import contextlib
+from collections import deque
 import email.utils
 import errno
 import hashlib
@@ -443,6 +444,149 @@ def wait_for_proxy(pool, deadline, cancelled, cport='?'):
                 time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
 
+
+class FixedProxyHealth:
+    """Single-port proxy health guard with shared probes and a short failure cooldown."""
+    def __init__(self, proxy_host, proxy_port, upstream_host, upstream_port, ttl=5.0, timeout=10.0, cooldown=5.0):
+        self.proxy_host, self.proxy_port = proxy_host, proxy_port
+        self.upstream_host, self.upstream_port = upstream_host, upstream_port
+        self.route = (proxy_host, proxy_port)
+        self.ttl, self.timeout, self.cooldown = ttl, timeout, cooldown
+        self.changed = threading.Condition()
+        self.checked_at = 0.0
+        self.healthy = False
+        self.checking = False
+        self.failed_until = 0.0
+        self.failure = None
+
+    def ensure(self, deadline, cancelled=lambda: False):
+        while True:
+            with self.changed:
+                if cancelled():
+                    raise ProxyCancelled("client closed during fixed-proxy health check")
+                now = time.monotonic()
+                if now >= deadline:
+                    raise ProxyUnavailable("fixed proxy health-check deadline reached")
+                if now < self.failed_until:
+                    raise ProxyUnavailable("fixed proxy 127.0.0.1:%d unavailable (%s)" %
+                                            (self.proxy_port, self.failure or "cooldown"))
+                if self.healthy and now - self.checked_at < self.ttl:
+                    return
+                if self.checking:
+                    self.changed.wait(min(0.1, max(0.0, deadline - now)))
+                    continue
+                self.checking = True
+                break
+        failure = None
+        try:
+            probe_proxy(self.upstream_host, self.upstream_port, self.route,
+                        min(self.timeout, max(0.1, deadline - time.monotonic())))
+        except Exception as exc:  # noqa: BLE001
+            failure = type(exc).__name__
+        with self.changed:
+            self.checking = False
+            self.checked_at = time.monotonic()
+            self.healthy = failure is None
+            self.failure = failure
+            self.failed_until = self.checked_at + self.cooldown if failure else 0.0
+            self.changed.notify_all()
+        if failure:
+            log("diagnostic: fixed proxy health failed port=%d error=%s cooldown=%gs" %
+                (self.proxy_port, failure, self.cooldown))
+            raise ProxyUnavailable("fixed proxy 127.0.0.1:%d unavailable (%s)" %
+                                    (self.proxy_port, failure))
+        log("diagnostic: fixed proxy health ok port=%d" % self.proxy_port)
+
+    def mark_failed(self, reason):
+        with self.changed:
+            self.healthy = False
+            self.failure = str(reason)[:80]
+            self.checked_at = time.monotonic()
+            self.failed_until = self.checked_at + self.cooldown
+            self.changed.notify_all()
+        log("diagnostic: fixed proxy network failure port=%d cooldown=%gs" %
+            (self.proxy_port, self.cooldown))
+
+
+class OverloadCircuitBreaker:
+    """Per-model circuit breaker for explicit pre-output capacity refusals."""
+    def __init__(self, default_cooldown=30.0):
+        self.default_cooldown = default_cooldown
+        self.lock = threading.Lock()
+        self.states = {}
+        self.recent = deque()
+
+    @staticmethod
+    def _key(model):
+        return model if isinstance(model, str) and model else "__unknown__"
+
+    def admit(self, model):
+        key = self._key(model)
+        now = time.monotonic()
+        with self.lock:
+            state = self.states.get(key)
+            if state is None:
+                return "closed", 0.0
+            remaining = state["until"] - now
+            if remaining > 0:
+                return "open", remaining
+            if state["probe_in_flight"]:
+                return "open", 1.0
+            state["probe_in_flight"] = True
+            return "half_open", 0.0
+
+    def record_overload(self, model, retry_after_seconds):
+        key = self._key(model)
+        now = time.monotonic()
+        delay = retry_after_seconds if retry_after_seconds > 0 else self.default_cooldown
+        delay = min(max(delay, 1.0), 86400.0)
+        with self.lock:
+            self.states[key] = {
+                "until": now + delay,
+                "retry_after": retry_after_seconds,
+                "probe_in_flight": False,
+                "failures": self.states.get(key, {}).get("failures", 0) + 1,
+            }
+            self.recent.append((now, key))
+            while self.recent and now - self.recent[0][0] > 60.0:
+                self.recent.popleft()
+            distinct = {model_name for _, model_name in self.recent}
+            return len(distinct) >= 2
+
+    def record_success(self, model):
+        with self.lock:
+            self.states.pop(self._key(model), None)
+
+    def release_probe(self, model):
+        with self.lock:
+            state = self.states.get(self._key(model))
+            if state is not None:
+                state["probe_in_flight"] = False
+
+    def retry_after_for(self, model):
+        with self.lock:
+            state = self.states.get(self._key(model))
+            return state.get("retry_after", 0.0) if state else 0.0
+
+    def remaining_for(self, model):
+        with self.lock:
+            state = self.states.get(self._key(model))
+            return max(0.0, state["until"] - time.monotonic()) if state else 0.0
+
+
+def request_model(handler, body):
+    """Read only the model name from an uncompressed JSON request; never retain request content."""
+    if len(body) > 64 << 20 or (handler.headers.get("Content-Encoding") or "identity").lower() not in ("", "identity"):
+        return "__unknown__"
+    try:
+        doc = json.loads(body)
+        model = doc.get("model") if isinstance(doc, dict) else None
+        if not isinstance(model, str) or not model:
+            return "__unknown__"
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", model)[:128] or "__unknown__"
+    except Exception:  # noqa: BLE001
+        return "__unknown__"
+
 def upstream_connection(timeout, proxy_route=None):
     host = ARGS.upstream_host
     port = ARGS.upstream_port
@@ -628,8 +772,12 @@ def apply_retry_guard(args):
     """Reduce retry amplification even when an old launcher supplies larger values."""
     args.max_attempts = min(5, max(1, args.max_attempts))
     args.total_budget = min(120.0, max(1.0, args.total_budget))
-    args.backoff_base = max(5.0, args.backoff_base)
-    args.backoff_max = max(args.backoff_base, args.backoff_max, 30.0)
+    if getattr(args, "overload_mode", "retry") == "fast-fail":
+        args.backoff_base = max(0.5, min(args.backoff_base, 1.0))
+        args.backoff_max = max(args.backoff_base, min(args.backoff_max, 8.0))
+    else:
+        args.backoff_base = max(5.0, args.backoff_base)
+        args.backoff_max = max(args.backoff_base, args.backoff_max, 30.0)
     args.commit_deadline = min(args.total_budget, max(1.0, args.commit_deadline))
 
 
@@ -968,6 +1116,7 @@ def analyze(handler, body):
         tb = len(json.dumps(tools, ensure_ascii=False).encode())
         parts.append(f"tools={tb}B/{len(tools)}")
     items = doc.get("input") or []
+    tool_output_bytes = 0
     if isinstance(items, list):
         by = {}
         for it in items:
@@ -976,8 +1125,15 @@ def analyze(handler, body):
                 role = "msg:" + (it.get("role") or "?")
             b = len(json.dumps(it, ensure_ascii=False).encode())
             by[role] = by.get(role, 0) + b
+            if role == "custom_tool_call_output":
+                tool_output_bytes += b
         top = ",".join(f"{k}={v}" for k, v in sorted(by.items(), key=lambda kv: -kv[1])[:4])
         parts.append(f"input={len(json.dumps(items, ensure_ascii=False).encode())}B/{len(items)}it({top})")
+        if tool_output_bytes >= getattr(ARGS, "warn_tool_output_bytes", 1 << 20):
+            parts.append(f"size_warning=large_tool_output({tool_output_bytes}B)")
+    tool_schema_bytes = len(json.dumps(tools, ensure_ascii=False).encode()) if tools else 0
+    if tool_schema_bytes >= getattr(ARGS, "warn_tool_schema_bytes", 256 << 10):
+        parts.append(f"size_warning=large_tool_schema({tool_schema_bytes}B)")
     if doc.get("prompt_cache_key"):
         parts.append("cache_key=yes")
     return " | " + (" ".join(parts) if parts else "empty")
@@ -1030,8 +1186,29 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         cport = self.client_address[1]
+        model = request_model(self, body)
         log(f"[{cport}] {self.command} {path} ({len(body)}B){analyze(self, body)}")
         deadline = time.monotonic() + ARGS.total_budget
+        breaker = getattr(ARGS, "overload_breaker", None)
+        if breaker is not None:
+            circuit, remaining = breaker.admit(model)
+            if circuit == "open":
+                self._local_overload_failure(cport, model, breaker.retry_after_for(model),
+                                              remaining, "model circuit open")
+                return
+        fixed_proxy_guard = getattr(ARGS, "fixed_proxy_guard", None)
+        if fixed_proxy_guard is not None:
+            try:
+                fixed_proxy_guard.ensure(min(deadline, time.monotonic() + ARGS.timeout), self._client_gone)
+            except ProxyCancelled:
+                if breaker is not None:
+                    breaker.release_probe(model)
+                return
+            except ProxyUnavailable as exc:
+                if breaker is not None:
+                    breaker.release_probe(model)
+                self._local_proxy_failure(cport, exc)
+                return
         attempt_no = 0
         last = None
         pool = getattr(ARGS, 'proxy_pool', None)
@@ -1040,10 +1217,14 @@ class Handler(BaseHTTPRequestHandler):
         sent_upstream = False
         while True:
             if self._client_gone():
+                if breaker is not None:
+                    breaker.release_probe(model)
                 # Codex cancelled the turn or exited; stop burning upstream quota.
                 log(f"[{cport}] abandoning retries after {attempt_no} attempts (client gone)")
                 return
             if time.monotonic() >= deadline:
+                if breaker is not None:
+                    breaker.release_probe(model)
                 log(f"[{cport}] giving up after {attempt_no} attempts reason=total-budget")
                 if last:
                     self._retry_failure(*last)
@@ -1054,9 +1235,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     proxy_route = wait_for_proxy(pool, network_deadline, self._client_gone, cport)
                 except ProxyCancelled:
+                    if breaker is not None:
+                        breaker.release_probe(model)
                     log(f"[{cport}] diagnostic: proxy recovery cancelled (client gone)")
                     return
                 except ProxyUnavailable as exc:
+                    if breaker is not None:
+                        breaker.release_probe(model)
                     self._local_proxy_failure(cport, exc)
                     return
                 if self._client_gone():
@@ -1071,15 +1256,41 @@ class Handler(BaseHTTPRequestHandler):
                 network_deadline=network_deadline if pool is not None and not sent_upstream else None,
             )
             if mode == "stream":
+                if breaker is not None:
+                    breaker.record_success(model)
                 log(f"[{cport}] attempt {attempt_no}: ok, streaming")
-                self._stream_back(resp_headers, prelude, conn, resp)
+                self._stream_back(resp_headers, prelude, conn, resp, model=model)
                 return
             if mode == "passthrough":
+                if breaker is not None:
+                    breaker.release_probe(model)
                 log(f"[{cport}] attempt {attempt_no}: upstream {status}, passthrough reason={resp}")
                 self._send_simple(status, resp_headers, prelude)
                 return
             last = (status, resp_headers, prelude)
-            log(f"[{cport}] attempt {attempt_no}: retryable ({resp}) retry_after_s={retry_after(resp_headers):.1f}")
+            wait_hint = retry_after(resp_headers)
+            is_explicit_overload = (status == 200 and resp == "overload") or (
+                status in (429, 500, 502, 503, 504) and "explicit_overload" in str(resp))
+            if mode == "retry" and status == 0 and fixed_proxy_guard is not None and str(resp).startswith("connect error:"):
+                fixed_proxy_guard.mark_failed(resp)
+                if breaker is not None:
+                    breaker.release_probe(model)
+                self._local_proxy_failure(cport, "fixed proxy connection failed: " + str(resp))
+                return
+            if is_explicit_overload:
+                cross_model = breaker.record_overload(model, wait_hint) if breaker is not None else False
+                if cross_model:
+                    log(f"[{cport}] diagnostic: cross_model_overload within 60s; account_or_route_wide issue suspected, not confirmed")
+                if getattr(ARGS, "overload_mode", "retry") == "fast-fail":
+                    short_max = getattr(ARGS, "overload_short_retry_max", 15.0)
+                    if wait_hint <= 0 or wait_hint > short_max or attempt_no >= 2:
+                        remaining = breaker.remaining_for(model) if breaker is not None else wait_hint
+                        self._local_overload_failure(cport, model, wait_hint, remaining,
+                                                      "explicit overload before output")
+                        return
+            elif breaker is not None:
+                breaker.release_probe(model)
+            log(f"[{cport}] attempt {attempt_no}: retryable ({resp}) retry_after_s={wait_hint:.1f}")
             if status:
                 sent_upstream = True
             if mode == "proxy_retry" and pool is not None:
@@ -1119,8 +1330,33 @@ class Handler(BaseHTTPRequestHandler):
     def _local_proxy_failure(self, cport, reason):
         log(f"[{cport}] diagnostic: {reason}; no direct fallback")
         if not self._client_gone():
-            self._send_simple(503, {"Content-Type": "text/plain", "Retry-After": AUTO_LOCAL_RETRY_AFTER},
-                              b"relay: no healthy local proxy (7890, 7897)\n")
+            payload = json.dumps({"error": {
+                "code": "relay_proxy_unavailable",
+                "message": "The configured local proxy is unavailable. The relay did not use a direct connection or another proxy. Check the configured single proxy port and retry manually."
+            }}).encode("utf-8")
+            self._send_simple(503, {"Content-Type": "application/json", "Cache-Control": "no-store",
+                                    "Retry-After": "1", "X-Codex-Relay-Reason": "proxy-unavailable"}, payload)
+
+    def _local_overload_failure(self, cport, model, server_delay, remaining, reason):
+        model_label = model if model != "__unknown__" else "unknown"
+        message = ("The upstream explicitly rejected this request before response output. "
+                   "V8 stopped locally instead of waiting for the server-directed delay; "
+                   "no alternate account, model, or proxy was selected. "
+                   "model=%s server_retry_after=%.1fs local_cooldown_remaining=%.1fs reason=%s. "
+                   "The request was not replayed by the relay." %
+                   (model_label, server_delay, remaining, reason))
+        payload = json.dumps({"error": {
+            "code": "relay_upstream_overload_fast_fail",
+            "message": message
+        }}).encode("utf-8")
+        log(f"[{cport}] local fast-fail: explicit upstream overload model={model_label} "
+            f"server_retry_after={server_delay:.1f}s cooldown_remaining={remaining:.1f}s "
+            f"reason={reason}; no upstream Retry-After forwarded")
+        if not self._client_gone():
+            # A local zero-second hint avoids the upstream's multi-minute Retry-After.
+            # Codex may retry a few times, but the per-model circuit blocks upstream POSTs.
+            self._send_simple(503, {"Content-Type": "application/json", "Cache-Control": "no-store",
+                                    "Retry-After": "0", "X-Codex-Relay-Reason": "upstream-overload-fast-fail"}, payload)
 
     def _retry_failure(self, status, headers, body):
         if status:
@@ -1192,7 +1428,7 @@ class Handler(BaseHTTPRequestHandler):
             if conn is not None:
                 conn.close()
 
-    def _stream_back(self, resp_headers, prelude, conn, resp):
+    def _stream_back(self, resp_headers, prelude, conn, resp, model="__unknown__"):
         # Once committed, preserve all bytes and close even if header delivery fails.
         cport = getattr(self, "client_address", (None, "?"))[1]
         ctype_diag, encoding_diag, _ = response_metadata(resp_headers)
@@ -1264,6 +1500,12 @@ class Handler(BaseHTTPRequestHandler):
             log(f"[{cport}] stream ended: {outcome}; terminal={terminal}; "
                 f"forwarded={forwarded}B; elapsed={time.monotonic() - started:.1f}s; "
                 f"code={error_code}; retry_after={retry_delay:g}s; skipped_events={skipped}; not replayed")
+            if diag and diag.overload:
+                breaker = getattr(ARGS, "overload_breaker", None)
+                if breaker is not None:
+                    cross_model = breaker.record_overload(model, retry_delay)
+                    if cross_model:
+                        log(f"[{cport}] diagnostic: cross_model_overload within 60s; account_or_route_wide issue suspected, not confirmed")
             if watch:
                 watch.close()
             if hasattr(resp, 'close'):
@@ -1332,12 +1574,23 @@ def main():
                         "closes stalled streams without replaying the POST")
     p.add_argument("--log", default="")
     p.add_argument("--identity-file", default="", help="local key for installer readiness verification")
+    p.add_argument("--overload-mode", choices=("fast-fail", "retry"), default="fast-fail",
+                   help="fast-fail long server-directed capacity waits; retry preserves V7 behavior")
+    p.add_argument("--overload-short-retry-max", type=positive_seconds, default=15.0)
+    p.add_argument("--overload-circuit-default", type=positive_seconds, default=30.0)
+    p.add_argument("--proxy-health-ttl", type=positive_seconds, default=5.0)
+    p.add_argument("--proxy-health-timeout", type=positive_seconds, default=10.0)
+    p.add_argument("--proxy-health-cooldown", type=positive_seconds, default=5.0)
+    p.add_argument("--warn-tool-output-bytes", type=int, default=1048576)
+    p.add_argument("--warn-tool-schema-bytes", type=int, default=262144)
     ARGS = p.parse_args()
     if not all(math.isfinite(v) for v in (ARGS.total_budget, ARGS.backoff_base,
                                         ARGS.backoff_max, ARGS.commit_deadline, ARGS.timeout)):
         p.error("timeout and retry parameters must be finite")
     if not 1 <= ARGS.prelude_limit <= 16 * 1024 * 1024:
         p.error("--prelude-limit must be between 1 and 16777216 bytes")
+    if ARGS.warn_tool_output_bytes < 1 or ARGS.warn_tool_schema_bytes < 1:
+        p.error("request-size warning thresholds must be positive")
     apply_retry_guard(ARGS)
     ARGS.identity_key = b""
     with open(__file__, "rb") as f:
@@ -1365,9 +1618,16 @@ def main():
     elif ARGS.proxy:
         host, _, port = ARGS.proxy.replace("http://", "").partition(":")
         ARGS.proxy = (host, int(port or 80))
+        if host in ("127.0.0.1", "localhost"):
+            ARGS.fixed_proxy_guard = FixedProxyHealth(
+                host, ARGS.proxy[1], ARGS.upstream_host, ARGS.upstream_port,
+                ARGS.proxy_health_ttl, ARGS.proxy_health_timeout, ARGS.proxy_health_cooldown)
+    ARGS.overload_breaker = OverloadCircuitBreaker(ARGS.overload_circuit_default)
 
     srv = LocalRelayServer(("127.0.0.1", ARGS.port), Handler)
-    log("diagnostic: response-compat v7 (upstream large SSE handling; bounded proxy recovery; conservative retry guard)")
+    log("diagnostic: response-compat v8 (per-model overload circuit; fast-fail long server waits; fixed-proxy health guard; size-only telemetry)")
+    log(f"diagnostic: overload_mode={ARGS.overload_mode} short_retry_max={ARGS.overload_short_retry_max:g}s circuit_default={ARGS.overload_circuit_default:g}s")
+    log(f"diagnostic: fixed_proxy_health={'enabled' if getattr(ARGS, 'fixed_proxy_guard', None) else 'disabled'}; no direct fallback")
     log(f"diagnostic: effective retry policy max_attempts={ARGS.max_attempts} total_budget={ARGS.total_budget:g}s backoff_base={ARGS.backoff_base:g}s backoff_max={ARGS.backoff_max:g}s")
     log(f"relay listening on 127.0.0.1:{ARGS.port} -> {ARGS.upstream_scheme}://{ARGS.upstream} via {ARGS.proxy}")
     srv.daemon_threads = True

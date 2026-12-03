@@ -13,7 +13,8 @@
     Local port for the relay. Default 8787. The config entry follows it.
 
 .PARAMETER Proxy
-    Upstream proxy, e.g. http://127.0.0.1:7897. Omit if your system proxy already
+    Upstream proxy, e.g. http://127.0.0.1:7890. V8 uses only the configured port;
+    it does not rotate to 7897 or fall back to a direct connection.
     covers chatgpt.com.
 
 .PARAMETER LaunchMode
@@ -29,7 +30,7 @@
     Do not edit config.toml; print the snippet to paste instead.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Proxy http://127.0.0.1:7897
+    powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Proxy http://127.0.0.1:7890 -LaunchMode Interactive
 #>
 [CmdletBinding()]
 param(
@@ -51,7 +52,7 @@ function Write-Warn2($msg){ Write-Host "  [!!] $msg" -ForegroundColor Yellow }
 Write-Host ""
 Write-Host "Codex Overload Fix - installer" -ForegroundColor Cyan
 Write-Host "-----------------------------" -ForegroundColor DarkGray
-Write-Step "Windows installer v7.1 (verified startup; mode=$LaunchMode)"
+Write-Step "Windows installer v8.0 (fast-fail; single-proxy guard; mode=$LaunchMode)"
 
 # ---------------------------------------------------------------- locations
 $root      = Split-Path -Parent $PSScriptRoot
@@ -157,11 +158,19 @@ $argList = @(
     "--port $Port",
     "--log `"$logPath`"",
     "--identity-file `"$identityFile`"",
-    '--max-attempts 30',
-    '--backoff-base 1',
+    '--max-attempts 5',
+    '--backoff-base 0.5',
     '--backoff-max 8',
-    '--total-budget 300',
-    '--commit-deadline 120'
+    '--total-budget 120',
+    '--commit-deadline 120',
+    '--overload-mode fast-fail',
+    '--overload-short-retry-max 15',
+    '--overload-circuit-default 30',
+    '--proxy-health-ttl 5',
+    '--proxy-health-timeout 10',
+    '--proxy-health-cooldown 5',
+    '--warn-tool-output-bytes 1048576',
+    '--warn-tool-schema-bytes 262144'
 )
 if ($Proxy) { $argList += "--proxy $Proxy" }
 $innerCmd = '"' + $python + '" "' + $relayPy + '" ' + ($argList -join ' ')
