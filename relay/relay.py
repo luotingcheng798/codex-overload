@@ -523,6 +523,8 @@ class OverloadCircuitBreaker:
 
     def admit(self, model):
         key = self._key(model)
+        if key == "__unknown__":
+            return "closed", 0.0
         now = time.monotonic()
         with self.lock:
             state = self.states.get(key)
@@ -538,6 +540,8 @@ class OverloadCircuitBreaker:
 
     def record_overload(self, model, retry_after_seconds):
         key = self._key(model)
+        if key == "__unknown__":
+            return False
         now = time.monotonic()
         delay = retry_after_seconds if retry_after_seconds > 0 else self.default_cooldown
         delay = min(max(delay, 1.0), 86400.0)
@@ -555,32 +559,67 @@ class OverloadCircuitBreaker:
             return len(distinct) >= 2
 
     def record_success(self, model):
+        key = self._key(model)
+        if key == "__unknown__":
+            return
         with self.lock:
-            self.states.pop(self._key(model), None)
+            self.states.pop(key, None)
 
     def release_probe(self, model):
+        key = self._key(model)
+        if key == "__unknown__":
+            return
         with self.lock:
-            state = self.states.get(self._key(model))
+            state = self.states.get(key)
             if state is not None:
                 state["probe_in_flight"] = False
 
     def retry_after_for(self, model):
+        key = self._key(model)
+        if key == "__unknown__":
+            return 0.0
         with self.lock:
-            state = self.states.get(self._key(model))
+            state = self.states.get(key)
             return state.get("retry_after", 0.0) if state else 0.0
 
     def remaining_for(self, model):
+        key = self._key(model)
+        if key == "__unknown__":
+            return 0.0
         with self.lock:
-            state = self.states.get(self._key(model))
+            state = self.states.get(key)
             return max(0.0, state["until"] - time.monotonic()) if state else 0.0
 
 
 def request_model(handler, body):
-    """Read only the model name from an uncompressed JSON request; never retain request content."""
-    if len(body) > 64 << 20 or (handler.headers.get("Content-Encoding") or "identity").lower() not in ("", "identity"):
+    """Inspect only the model field, including supported compressed request bodies."""
+    limit = 64 << 20
+    if len(body) > limit:
         return "__unknown__"
+    encoding = (handler.headers.get("Content-Encoding") or "identity").lower().strip()
     try:
-        doc = json.loads(body)
+        if encoding in ("", "identity"):
+            raw = body
+        elif encoding == "gzip":
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw = decoder.decompress(body, limit + 1)
+            if len(raw) > limit or decoder.unconsumed_tail or not decoder.eof:
+                return "__unknown__"
+            raw += decoder.flush(limit + 1 - len(raw))
+        elif encoding == "deflate":
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(body, limit + 1)
+            if len(raw) > limit or decoder.unconsumed_tail or not decoder.eof:
+                return "__unknown__"
+            raw += decoder.flush(limit + 1 - len(raw))
+        elif encoding == "zstd":
+            import zstandard
+            raw = zstandard.ZstdDecompressor().decompress(body, max_output_size=limit)
+        else:
+            return "__unknown__"
+        if len(raw) > limit:
+            return "__unknown__"
+        doc = json.loads(raw)
         model = doc.get("model") if isinstance(doc, dict) else None
         if not isinstance(model, str) or not model:
             return "__unknown__"

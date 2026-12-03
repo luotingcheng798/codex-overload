@@ -58,6 +58,34 @@ def event(value):
     return b'data: ' + json.dumps(value).encode() + b'\n\n'
 
 
+
+
+class RequestModelInspectionTests(unittest.TestCase):
+    def test_reads_model_from_identity_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "identity"})
+        self.assertEqual(relay.request_model(handler, b'{"model":"gpt-6.2-astra"}'), "gpt-6.2-astra")
+
+    def test_reads_model_from_gzip_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "gzip"})
+        body = gzip.compress(b'{"model":"gpt-6.2-astra"}')
+        self.assertEqual(relay.request_model(handler, body), "gpt-6.2-astra")
+
+    def test_reads_model_from_deflate_json(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "deflate"})
+        body = zlib.compress(b'{"model":"gpt-6-astra"}')
+        self.assertEqual(relay.request_model(handler, body), "gpt-6-astra")
+
+    def test_unsupported_or_invalid_compression_returns_unknown(self):
+        handler = types.SimpleNamespace(headers={"Content-Encoding": "br"})
+        self.assertEqual(relay.request_model(handler, b"compressed"), "__unknown__")
+
+    def test_unknown_model_does_not_open_a_global_circuit(self):
+        breaker = relay.OverloadCircuitBreaker(30.0)
+        self.assertFalse(breaker.record_overload("__unknown__", 330.0))
+        self.assertEqual(breaker.admit("gpt-6.2-astra"), ("closed", 0.0))
+        self.assertEqual(breaker.admit("__unknown__"), ("closed", 0.0))
+        self.assertEqual(breaker.retry_after_for("__unknown__"), 0.0)
+
 class RelayStartupTests(unittest.TestCase):
     def test_stream_idle_timeout_requires_positive_finite_seconds(self):
         for value in ('0', '-1', 'nan', 'inf', '-inf'):
