@@ -519,6 +519,7 @@ class RequestTelemetry:
         self.lock = threading.Lock()
         self.recent = {}
         self.inflight = {}
+        self.inflight_fingerprints = {}
         self.operations = 0
 
     def begin(self, model, body):
@@ -530,7 +531,9 @@ class RequestTelemetry:
             while bucket and now - bucket[0] > self.duplicate_window:
                 bucket.popleft()
             duplicate_count = len(bucket)
+            duplicate_inflight = self.inflight_fingerprints.get(fingerprint, 0)
             bucket.append(now)
+            self.inflight_fingerprints[fingerprint] = duplicate_inflight + 1
             self.operations += 1
             if self.operations % 128 == 0 or len(self.recent) > self.max_fingerprints:
                 cutoff = now - self.duplicate_window
@@ -548,6 +551,7 @@ class RequestTelemetry:
             "model": model_key,
             "fingerprint": fingerprint,
             "duplicate_count": duplicate_count,
+            "duplicate_inflight": duplicate_inflight,
             "model_inflight": active,
             "started": now,
         }
@@ -562,6 +566,12 @@ class RequestTelemetry:
                 self.inflight[model_key] = active
             else:
                 self.inflight.pop(model_key, None)
+            fingerprint = token["fingerprint"]
+            fp_active = max(0, self.inflight_fingerprints.get(fingerprint, 1) - 1)
+            if fp_active:
+                self.inflight_fingerprints[fingerprint] = fp_active
+            else:
+                self.inflight_fingerprints.pop(fingerprint, None)
             return active
 
     def snapshot(self, model):
@@ -1025,7 +1035,8 @@ class StreamDiagnostic:
 
 
 def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cport="?",
-            stream_idle_timeout=None, proxy_route=None, network_deadline=None):
+            stream_idle_timeout=None, proxy_route=None, network_deadline=None,
+            model="unknown", request_fingerprint="unavailable"):
     """Preserve response bytes; retry explicit refusals or pre-send connect errors."""
     connect_by = min(commit_by, network_deadline) if network_deadline is not None else commit_by
     if network_deadline is not None and time.monotonic() >= network_deadline:
@@ -1058,6 +1069,7 @@ def attempt(path, headers, body, timeout, commit_by, cancelled=lambda: False, cp
                 return "passthrough", 503, {"Content-Type": "text/plain", "Retry-After": AUTO_LOCAL_RETRY_AFTER}, b"relay: local proxy recovery deadline reached\n", None, "proxy recovery deadline"
             conn.sock.settimeout(min(timeout, max(0.05, commit_by - time.monotonic())))
         conn.request("POST", path, body=body, headers=headers)
+        log(f"[{cport}] diagnostic: upstream POST sent model={model} request_fp={request_fingerprint}")
         conn.sock = WatchedSocket(conn.sock, watch, timeout)
         resp = conn.getresponse()
         response_headers = ResponseHeaders(resp.getheaders())
@@ -1304,12 +1316,15 @@ class Handler(BaseHTTPRequestHandler):
         log(f"[{cport}] {self.command} {path} ({len(body)}B){analyze(self, body)} "
             f"request_fp={fp.get('fingerprint', 'unavailable')} "
             f"duplicate_30s={fp.get('duplicate_count', 0)} "
+            f"duplicate_inflight={fp.get('duplicate_inflight', 0)} "
             f"model_inflight={fp.get('model_inflight', 0)}")
         deadline = time.monotonic() + ARGS.total_budget
         breaker = getattr(ARGS, "overload_breaker", None)
         if breaker is not None:
             circuit, remaining = breaker.admit(model)
             if circuit == "open":
+                log(f"[{cport}] diagnostic: local circuit reject model={model} upstream_post=0 "
+                    f"cooldown_remaining={remaining:.1f}s")
                 self._local_overload_failure(cport, model, breaker.retry_after_for(model),
                                               remaining, "model circuit open")
                 return
@@ -1373,6 +1388,7 @@ class Handler(BaseHTTPRequestHandler):
                 stream_idle_timeout=getattr(ARGS, "stream_idle_timeout", None),
                 proxy_route=proxy_route,
                 network_deadline=network_deadline if pool is not None and not sent_upstream else None,
+                model=model, request_fingerprint=fp.get("fingerprint", "unavailable"),
             )
             if mode == "stream":
                 if breaker is not None:

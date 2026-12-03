@@ -70,12 +70,14 @@ class RequestTelemetryTests(unittest.TestCase):
         second = tracker.begin("gpt-6-astra", b'{"model":"gpt-6-astra","input":"same"}')
         self.assertEqual(first["duplicate_count"], 0)
         self.assertEqual(second["duplicate_count"], 1)
+        self.assertEqual(second["duplicate_inflight"], 1)
         self.assertEqual(second["model_inflight"], 2)
         self.assertEqual(first["fingerprint"], second["fingerprint"])
         self.assertEqual(tracker.snapshot("gpt-6-astra"), 2)
         self.assertEqual(tracker.finish(first), 1)
         self.assertEqual(tracker.finish(second), 0)
         self.assertEqual(tracker.snapshot("gpt-6-astra"), 0)
+        self.assertEqual(tracker.inflight_fingerprints, {})
 
     def test_different_bodies_have_different_fingerprints(self):
         tracker = relay.RequestTelemetry(duplicate_window=30)
