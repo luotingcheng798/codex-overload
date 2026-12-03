@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import hashlib
 import gzip
+import zlib
 import http.client
 import importlib.util
 import io
