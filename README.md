@@ -26,7 +26,7 @@ This fork merges upstream `1910d4e` (large SSE echoes, retry hints, terminal dia
 
 ## V8.1 · request fingerprint and concurrency diagnostics
 
-V8.1 adds privacy-preserving request telemetry. It calculates a truncated SHA-256 fingerprint of each Responses request body, counts identical fingerprints seen within a 30-second window, and tracks in-flight requests per model. Logs show only the fingerprint, duplicate count, model name, concurrency count and duration—not request bodies, tool arguments, credentials or response text.
+V8.1 adds privacy-preserving request telemetry. It calculates a truncated SHA-256 fingerprint of each Responses request body, counts identical fingerprints seen within a 30-second window, and tracks in-flight requests per model. Logs show only the fingerprint, duplicate count, in-flight duplicate count, model name, per-model concurrency count and duration—not request bodies, tool arguments, credentials or response text. The relay separately logs when an upstream POST is actually sent and when a request is rejected locally by the circuit.
 
 **Important:** duplicate detection is observe-only. It does not drop, merge, replay, delay or rewrite requests. Identical request bodies can still represent legitimate client behavior; telemetry is collected to establish whether the client is retrying or issuing parallel work before any future concurrency policy is considered.
 
